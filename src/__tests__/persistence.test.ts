@@ -7,7 +7,8 @@ import { mkdtemp, rm, readFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createSimulator, ForgeSimulator } from '../simulator.js';
-import { saveState, loadState, hasPersistedState, getSQLDumpPath, claimStateLock, ownsStateLock, releaseStateLock } from '../persistence.js';
+import { saveState, loadState, hasPersistedState, getSQLDumpPath, clearState, claimStateLock, ownsStateLock, releaseStateLock } from '../persistence.js';
+import { existsSync } from 'node:fs';
 
 describe('Persistence', () => {
   let sim: ForgeSimulator;
@@ -54,11 +55,19 @@ describe('Persistence', () => {
       expect(await sim2.kvs.get('key3')).toEqual([1, 2, 3]);
     });
 
-    it('skips save when KVS is empty', async () => {
+    it('writes the empty state, so a delete survives a restart', async () => {
+      await sim.kvs.set('key1', 'value1');
       await saveState(sim, stateDir);
 
-      // No data → no entities.json.
-      await expect(access(join(stateDir, 'entities.json'))).rejects.toThrow();
+      // The next session deletes the key and exits: the file must say so.
+      await sim.kvs.delete('key1');
+      await saveState(sim, stateDir);
+      const saved = JSON.parse(await readFile(join(stateDir, 'entities.json'), 'utf-8'));
+      expect(saved.kvs).toEqual([]);
+
+      const sim2 = createSimulator();
+      expect(await loadState(sim2, stateDir)).toBe(true);
+      expect(await sim2.kvs.get('key1')).toBeUndefined();
     });
 
     it('handles missing state dir gracefully', async () => {
@@ -123,6 +132,18 @@ describe('Persistence', () => {
       expect(rows[1].name).toBe('Bob');
 
       await sim2.sql.stop();
+    }, 60_000);
+
+    it('dropping every table removes the dump, so they do not return', async () => {
+      await sim.sql.start();
+      await sim.sql.executeMultiStatement(`CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);`);
+      await saveState(sim, stateDir);
+      expect(await getSQLDumpPath(stateDir)).toBeDefined();
+
+      await sim.sql.executeMultiStatement(`DROP TABLE t;`);
+      await saveState(sim, stateDir);
+      expect(await getSQLDumpPath(stateDir)).toBeUndefined();
+      await sim.sql.stop();
     }, 60_000);
 
     it('handles foreign key constraints on restore', async () => {
@@ -245,9 +266,11 @@ describe('Persistence', () => {
       expect(data.value).toBe('sk-12345');
     });
 
-    it('skips save when entity store is empty', async () => {
+    it('writes an empty entity store', async () => {
       await saveState(sim, stateDir);
-      await expect(access(join(stateDir, 'entities.json'))).rejects.toThrow();
+      const saved = JSON.parse(await readFile(join(stateDir, 'entities.json'), 'utf-8'));
+      expect(saved.entities ?? []).toEqual([]);
+      expect(await hasPersistedState(stateDir)).toBe(true);
     });
 
     it('hasPersistedState returns true when entities exist', async () => {
@@ -260,6 +283,118 @@ describe('Persistence', () => {
   });
 
   // ── hasPersistedState ──────────────────────────────────────────────
+
+  // ── Object Store ─────────────────────────────────────────────────────
+
+  describe('Object Store', () => {
+    it('is restored when it is the only state, and a delete survives a restart', async () => {
+      await sim.objectStore.put('kept', Buffer.from('kept-data'));
+      await sim.objectStore.put('gone', Buffer.from('gone-data'));
+      await saveState(sim, stateDir);
+      expect(await hasPersistedState(stateDir)).toBe(true);
+
+      await sim.objectStore.delete('gone');
+      await saveState(sim, stateDir);
+
+      const sim2 = createSimulator();
+      expect(await loadState(sim2, stateDir)).toBe(true);
+      expect((await sim2.objectStore.download('kept'))?.toString()).toBe('kept-data');
+      expect(await sim2.objectStore.get('gone')).toBeUndefined();
+      sim2.objectStore.reset();
+    });
+
+    it('a pre-signed URL minted before a restart still answers after it', async () => {
+      await sim.objectStore.put('blob', Buffer.from('blob-data'));
+      const { url } = (await sim.objectStore.createDownloadUrl('blob'))!;
+      const token = url.split('/__object-store/')[1];
+      await saveState(sim, stateDir);
+      sim.objectStore.reset(); // the old process is gone, its server with it
+
+      const sim2 = createSimulator();
+      await loadState(sim2, stateDir);
+      // The dev server keeps its origin across restarts; headless, reach the
+      // restored token through sim2's own server.
+      const fresh = (await sim2.objectStore.createDownloadUrl('blob'))!.url;
+      const base = fresh.split('/__object-store/')[0];
+      const res = await fetch(`${base}/__object-store/${token}`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('blob-data');
+      sim2.objectStore.reset();
+    });
+  });
+
+  // ── Web trigger URLs ─────────────────────────────────────────────────
+
+  describe('Web trigger URLs', () => {
+    const MANIFEST = (hooks: string[]) => `
+modules:
+  webtrigger:
+${hooks.map((k) => `    - key: ${k}\n      function: fn`).join('\n')}
+  function:
+    - key: fn
+      handler: index.handler
+app:
+  id: ari:cloud:ecosystem::app/persist-hooks
+  runtime:
+    name: nodejs22.x
+`;
+
+    it('a URL is the same after a restart, and a deleted one stays deleted', async () => {
+      await sim.loadManifest(MANIFEST(['hook', 'other']));
+      const url = await sim.webTriggerUrls.getUrl('hook');
+      const otherUrl = await sim.webTriggerUrls.getUrl('other');
+      await sim.webTriggerUrls.deleteUrl(otherUrl);
+      await saveState(sim, stateDir);
+
+      const sim2 = createSimulator();
+      await loadState(sim2, stateDir);
+      await sim2.loadManifest(MANIFEST(['hook', 'other']));
+      expect(await sim2.webTriggerUrls.getUrl('hook')).toBe(url);
+      expect(await sim2.webTriggerUrls.queryUrls()).toEqual([{ moduleKey: 'hook', url }]);
+      // The stored URL is still the app's to delete.
+      await sim2.webTriggerUrls.deleteUrl(url);
+      expect(await sim2.webTriggerUrls.queryUrls()).toEqual([]);
+    });
+
+    it('the URL host derives from the app id, not from the process', async () => {
+      await sim.loadManifest(MANIFEST(['hook']));
+      const sim2 = createSimulator();
+      await sim2.loadManifest(MANIFEST(['hook']));
+      const host = (u: string) => new URL(u).host;
+      expect(host(await sim.webTriggerUrls.getUrl('hook'))).toBe(host(await sim2.webTriggerUrls.getUrl('hook')));
+      expect(host(await sim.webTriggerUrls.getUrl('hook'))).toMatch(/^[0-9a-f-]{36}\.hello\.atlassian-dev\.net$/);
+    });
+
+    it('a restored URL whose module left the manifest is dropped', async () => {
+      await sim.loadManifest(MANIFEST(['hook', 'other']));
+      await sim.webTriggerUrls.getUrl('other');
+      await saveState(sim, stateDir);
+
+      const sim2 = createSimulator();
+      await loadState(sim2, stateDir);
+      await sim2.loadManifest(MANIFEST(['hook']));
+      expect(await sim2.webTriggerUrls.queryUrls()).toEqual([]);
+    });
+  });
+
+  // ── clearState ───────────────────────────────────────────────────────
+
+  describe('clearState', () => {
+    it('removes every state file so nothing comes back on a later boot', async () => {
+      await sim.kvs.set('k', 'v');
+      await sim.objectStore.put('o', Buffer.from('x'));
+      await saveState(sim, stateDir);
+      expect(await hasPersistedState(stateDir)).toBe(true);
+
+      clearState(stateDir);
+      expect(existsSync(stateDir)).toBe(false);
+      expect(await hasPersistedState(stateDir)).toBe(false);
+      // A later boot claims the lock again; the directory comes back empty.
+      claimStateLock(stateDir);
+      expect(await hasPersistedState(stateDir)).toBe(false);
+      releaseStateLock(stateDir);
+    });
+  });
 
   describe('hasPersistedState', () => {
     it('returns false for empty directory', async () => {

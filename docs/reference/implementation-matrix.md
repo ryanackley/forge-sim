@@ -95,7 +95,7 @@ The main backend API package. Imported by resolver/trigger/consumer functions.
 | `authorize(provider)` | 🔇 | — | No-op, always resolves |
 | `invokeRemote(key, payload)` | ✅ | `remotes.test.ts` | Full — RemoteProxy with mock-first routing, real HTTP fallback with FIT auth |
 | `invokeService(key, options)` | ❌ | `shim-contract-types.test.ts` | Exported with the real signature, throws not-implemented — Container services are an Atlassian developer preview (#19) |
-| `webTrigger.getUrl(key)` | ✅ | `web-trigger.test.ts` | Dev server running: real routable local URL (`http://localhost:<port>/x1/<id>`, served). Headless: Forge-shaped synthetic URL; fire the trigger with `sim.fireWebTrigger(key)` instead. `deleteUrl`/`queryUrls` mirrored, including the real v2-URL parse quirk. |
+| `webTrigger.getUrl(key)` | ✅ | `web-trigger.test.ts`, `persistence.test.ts` | Dev server running: real routable local URL (`http://localhost:<port>/x1/<id>`, served). Headless: Forge-shaped synthetic URL whose host derives from the app id; fire the trigger with `sim.fireWebTrigger(key)` instead. `deleteUrl`/`queryUrls` mirrored, including the real v2-URL parse quirk. URLs are stable across `forge-sim dev` restarts (persisted with the app state). |
 | `getAppContext()` | ✅ | `shims.test.ts` | Returns real values from manifest (appId, moduleKey) and connected account (cloudId). ARIs match Atlassian format. `invocationRemainingTimeInMillis()` returns 25s. |
 | `__getRuntime()` | 🔇 | — | Internal, undocumented; necessary for `@forge/api` import chain not to explode. Returns `{ isEcosystemApp: false }` |
 | `bindInvocationContext(fn)` | 🔇 | — | Internal, undocumented; necessary for `@forge/api` import chain not to explode. Returns the function unchanged |
@@ -254,7 +254,7 @@ Range requests.
 | API | Status | Tests | Notes |
 |-----|--------|-------|-------|
 | `objectStore.createUploadUrl(body)` | ✅ | `object-store.test.ts` | Pre-signed PUT URL; checksum (`sha256`/`md5`) verified on upload |
-| `objectStore.createDownloadUrl(key, options?)` | ✅ | `object-store.test.ts` | Pre-signed GET URL; supports HTTP Range / 206 responses. Throws a helpful TypeError on non-string key |
+| `objectStore.createDownloadUrl(key, options?)` | ✅ | `object-store.test.ts` | Pre-signed GET URL; supports HTTP Range / 206 responses. Throws a helpful TypeError on non-string key. Valid until its own expiry, across a `forge-sim dev` restart |
 | `objectStore.createPublicUploadUrl(body)` | ✅ | `object-store.test.ts` | CDN bucket variant |
 | `objectStore.createPublicDownloadUrl(key, options?)` | ✅ | `object-store.test.ts` | CDN bucket variant |
 | `objectStore.createCDNUrl(key, options?)` | ✅ | `object-store.test.ts` | CDN URL with cache options |

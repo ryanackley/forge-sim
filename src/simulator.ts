@@ -293,35 +293,11 @@ export class ForgeSimulator {
       }
     }
 
-    // Clear previous routing state
-    this.moduleRouting.clear();
+    // No handler code is loaded on this path, so no definition has an owner.
     this.resolverOwnership.clear();
-
-    // Wire up consumers from manifest
-    for (const consumer of this.manifest.consumers) {
-      this.log('info', `Registered consumer "${consumer.key}" for queue "${consumer.queue}"`);
-    }
-
-    // Register module routing and log discovered modules
-    for (const ui of this.manifest.uiModules) {
-      this.log('info', `Found UI module: ${ui.type} "${ui.key}"`);
-      this.registerModuleRoute(ui.key, {
-        resolverFunctionKey: ui.resolverFunctionKey,
-        endpointKey: ui.endpointKey,
-        moduleType: ui.type,
-      });
-    }
-
-    // Wire up remotes from manifest
-    this.remotes.setManifest(this.manifest);
-    for (const [key, remote] of this.manifest.remotes) {
-      this.log('info', `Found remote: "${key}" → ${remote.baseUrl}`);
-    }
-    for (const [key, ep] of this.manifest.endpoints) {
-      this.log('info', `Found endpoint: "${key}" → remote "${ep.remote}"`);
-    }
-
-    this.wireAuthProviders(this.manifest);
+    // One wiring for every way a manifest reaches the sim (module routing,
+    // web trigger modules, remotes, providers): the same as deploy()'s.
+    this.loadManifestData(this.manifest);
 
     return this.manifest;
   }
@@ -390,7 +366,10 @@ export class ForgeSimulator {
     for (const wt of manifest.webTriggers) {
       this.log('info', `Found web trigger: "${wt.key}" → function "${wt.functionKey}"`);
     }
-    this.webTriggerUrls.registerModules(manifest.webTriggers);
+    this.webTriggerUrls.registerModules(
+      manifest.webTriggers,
+      (manifest.raw.app as { id?: string } | undefined)?.id,
+    );
 
     // Wire up remotes with manifest data
     this.remotes.setManifest(manifest);

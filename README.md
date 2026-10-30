@@ -193,7 +193,7 @@ Dev mode features:
 - **Simulates Forge services locally** — Functions, queues, consumers, SQL, KVS, etc.
 - **Real API access** — connect your Atlassian account and `requestJira()` hits your real site
 - **Local Debugging tools** — KVS browser, SQL console, log viewer, event triggers at `localhost:5173/__tools/`
-- **Persistent state** — KVS and SQL survive restarts. `--clean` to start fresh.
+- **Persistent state** — KVS, Object Store, web trigger URLs and SQL survive restarts. `--clean` to start fresh.
 
 <p align="center">
   <img src="docs/media/devmode-demo.gif" alt="forge-sim dev mode: instant local deploy, UIKit 2 rendering, and dev tools" width="720">

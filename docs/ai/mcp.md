@@ -141,7 +141,7 @@ What the two surfaces **do** share is the `.forge-sim/` directory on disk:
 | `variables.json` | ✅ Shared | Environment variables — read at deploy time by every surface. |
 | `fit-keys/` | ✅ Shared | FIT signing keys for remotes. Sharing these means your remote backend's cached JWKS stays valid across surfaces. |
 | `bundles/` | ✅ Shared | Resolver bundle cache. Each deploy writes fresh files, so concurrent use is safe. |
-| `state/` | ❌ Dev mode only | Persisted KVS + SQL state, auto-saved and restored by `forge-sim dev`. The MCP daemon and test library never read or write it: seeding KVS via `forge_kvs_set` does not appear in dev mode, and dev-mode data does not appear in `forge_kvs_list`. |
+| `state/` | ❌ Dev mode only | Persisted KVS, Object Store, web trigger URL and SQL state, auto-saved and restored by `forge-sim dev`. The MCP daemon and test library never read or write it: seeding KVS via `forge_kvs_set` does not appear in dev mode, and dev-mode data does not appear in `forge_kvs_list`. |
 
 In practice: credentials, secrets, and variables are set-once-and-shared; runtime data is per-process. Running `forge-sim dev` and an MCP session against the same app directory at the same time is fine; they won't corrupt each other, they just won't see each other's data.
 

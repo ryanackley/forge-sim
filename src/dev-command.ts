@@ -27,7 +27,7 @@ import { deploy, extractEntryScripts, type DeployResult } from './deployer.js';
 import { printManifestWarnings } from './manifest-validation.js';
 import { createDevServer } from './dev-server.js';
 import { parseManifest, type ParsedManifest, type ManifestUIModule, BACKGROUND_SCRIPT_TYPES, getCompatibleBackgroundScripts } from './manifest.js';
-import { saveState, loadState, hasPersistedState, getSQLDumpPath, claimStateLock, ownsStateLock, releaseStateLock } from './persistence.js';
+import { saveState, loadState, getSQLDumpPath, clearState, claimStateLock, ownsStateLock, releaseStateLock } from './persistence.js';
 import { buildDefaultContext, buildForgeContext, contextFlagForModuleType, type RenderContextOptions } from './context.js';
 import { createWebTriggerHandler } from './web-trigger.js';
 import { startTypeCheckWatch, type TypeCheckWatcher } from './type-checker.js';
@@ -1411,6 +1411,15 @@ export async function devCommand(options: DevCommandOptions) {
   console.log('  ─────────────────');
   console.log('');
 
+  // --clean wipes the state directory itself, so nothing persisted before
+  // this boot can return on a later one (a skipped load would leave the
+  // files in place for the next plain boot).
+  if (clean) {
+    clearState(stateDir);
+    console.log('  🧹 Cleared persisted state (--clean)');
+    console.log('');
+  }
+
   // Claim state-writer ownership. If an older instance is still running
   // against this app dir, it stops persisting on its next autosave tick —
   // this instance's state is the one that survives.
@@ -1523,20 +1532,22 @@ export async function devCommand(options: DevCommandOptions) {
   console.log(`  ⚙️  Starting simulator...`);
   const sim = createSimulator();
 
-  // 4a. Configure SQL restore BEFORE deploy — deploy can trigger scheduled
-  // triggers (migrations) which lazily start SQL. The init file must be set
-  // before that happens so persisted tables exist when migrations check.
-  if (!clean) {
-    const sqlDumpPath = await getSQLDumpPath(stateDir);
-    if (sqlDumpPath) {
-      sim.sql.setInitSQLFilePath(sqlDumpPath);
-      // Read table count for logging
-      const { readFileSync } = await import('node:fs');
-      const dump = readFileSync(sqlDumpPath, 'utf-8');
-      const tableCount = (dump.match(/CREATE TABLE/gi) || []).length;
-      console.log(`  📂 Restoring SQL state (${tableCount} tables) on MySQL boot`);
-    }
+  // 4a. Restore persisted state BEFORE deploy. A boot is the session's
+  // deploy: it fires the scheduled triggers, and on Forge those run against
+  // the installation's stored data. Restoring after them would hand each
+  // trigger an empty store and then overwrite its writes with the snapshot.
+  // SQL is restored by MySQL itself from the dump (initSQLFilePath), which
+  // must be set before deploy lazily starts it.
+  const sqlDumpPath = await getSQLDumpPath(stateDir);
+  if (sqlDumpPath) {
+    sim.sql.setInitSQLFilePath(sqlDumpPath);
+    // Read table count for logging
+    const { readFileSync } = await import('node:fs');
+    const dump = readFileSync(sqlDumpPath, 'utf-8');
+    const tableCount = (dump.match(/CREATE TABLE/gi) || []).length;
+    console.log(`  📂 Restoring SQL state (${tableCount} tables) on MySQL boot`);
   }
+  await loadState(sim, stateDir);
 
   // Set the global simulator instance so that @forge/* shims
   // (loaded via our module hooks) can register handlers directly
@@ -1600,15 +1611,7 @@ export async function devCommand(options: DevCommandOptions) {
     console.error(`     Fix the error above and save — forge-sim will auto-redeploy.`);
   }
 
-  // 4b. Restore KVS state (unless --clean)
-  // (SQL restore already configured in 4a via initSQLFilePath)
-  if (!clean) {
-    if (await hasPersistedState(stateDir)) {
-      await loadState(sim, stateDir);
-    }
-  }
-
-  // 4c. Connect to real Atlassian APIs — dev connects by default when
+  // 4b. Connect to real Atlassian APIs — dev connects by default when
   // credentials exist (`--offline` / FORGE_SIM_CONNECT=0 to skip).
   await loadDevAuth(sim, { appDir, offline });
 

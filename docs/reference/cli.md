@@ -32,7 +32,7 @@ forge-sim dev [appDir]
 - JWKS endpoint at `http://localhost:5173/__forge/jwks.json` (when remotes are configured)
 - Web trigger endpoints at `http://localhost:5173/__trigger/<key>` (when web triggers are defined)
 
-**State persistence:** On exit (`Ctrl+C`), KVS and SQL data are saved to `<app>/.forge-sim/state/`. On next startup, state is restored. Use `--clean` to ignore persisted state.
+**State persistence:** On exit (`Ctrl+C`) and every 30 s, the app's state is saved to `<app>/.forge-sim/state/`: KVS, Custom Entities and secrets (`entities.json`), Object Store objects and unexpired pre-signed URLs (`object-store.json`), web trigger URLs (`web-triggers.json`) and SQL (`sql.dump`). A save writes what the stores hold at that moment, an empty store included, so a delete, a dropped table or a cleared store survives a restart as surely as a write. On the next startup the state is restored **before** the backend deploys, so the scheduled triggers that fire at boot see it, as they would on Forge. Web trigger URLs are stable across restarts (the host derives from the app id, the ids are persisted), and a pre-signed URL keeps answering until its own expiry. `--clean` deletes the state directory before anything loads, so nothing from before it can come back on a later boot.
 
 **File-based mocks:** `<app>/.forge-sim/mocks.json` is applied before the initial deploy and hot-reloaded on save — see [Local development](../local-development/README.md#file-based-mocks-forge-simmocksjson).
 
