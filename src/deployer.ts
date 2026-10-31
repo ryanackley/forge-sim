@@ -8,6 +8,7 @@
  * This is the "deploy to sim" equivalent — one call, zero app modifications.
  */
 
+import { setSimulator } from './shims/globals.js';
 import { resolve, join, dirname, sep as pathSep, relative } from 'node:path';
 import { access, mkdir, writeFile, readFile, readdir, unlink, stat, rm } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
@@ -905,7 +906,10 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     await options.afterReset?.();
   }
 
-  // 1b. If there are UI resources, install the bridge and connect to sim
+  // 1b. Bind this simulator to the seams before any app code loads: the
+  // code registers through them, and a backend-only app needs that as much
+  // as one with UI resources. With resources, also install the bridge.
+  setSimulator(sim);
   if (manifest.resources.size > 0) {
     sim.ui.ensureBridge();
   }

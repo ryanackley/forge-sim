@@ -57,6 +57,20 @@ export function installForgeFetch(sim: ForgeSimulator): void {
   ) => dispatchForgeFetch(sim, descriptor ?? {}, path, init);
 }
 
+/**
+ * Point the seam at no simulator (after `sim.stop()`): every backend call
+ * rejects naming the stop, instead of reading or writing a store nobody
+ * will look at again.
+ */
+export function uninstallForgeFetch(): void {
+  (global as any).__forge_fetch__ = (descriptor: ForgeFetchDescriptor | null | undefined, path: string) =>
+    Promise.reject(new Error(
+      `forge-sim: no live simulator for ${descriptor?.type ?? 'backend'} call ${path}. ` +
+      'The simulator this app code was deployed into has been stopped (sim.stop()), ' +
+      'or none has been constructed yet.',
+    ));
+}
+
 async function dispatchForgeFetch(
   sim: ForgeSimulator,
   descriptor: ForgeFetchDescriptor,

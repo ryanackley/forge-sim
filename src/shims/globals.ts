@@ -8,10 +8,19 @@
 
 import type { ForgeSimulator } from '../simulator.js';
 import { installForgeRuntime } from '../runtime/forge-runtime.js';
-import { installForgeFetch } from '../runtime/seam-fetch.js';
-import { installBridgeSeam } from '../ui/bridge.js';
+import { installForgeFetch, uninstallForgeFetch } from '../runtime/seam-fetch.js';
+import { installBridgeSeam, detachBridgeSimulator } from '../ui/bridge.js';
 
 const SIM_KEY = Symbol.for('forge-sim.instance');
+
+/**
+ * Simulators constructed and not yet stopped. The seams are process
+ * globals, so only one simulator can own them at a time: whichever bound
+ * them last. A second live simulator means app code deployed into the
+ * first now reaches the second, which is why constructing one warns.
+ */
+const liveSimulators = new Set<ForgeSimulator>();
+let warnedSecondLive = false;
 
 /**
  * Set the active simulator instance.
@@ -34,13 +43,61 @@ export function setSimulator(sim: ForgeSimulator): void {
 }
 
 /**
+ * Bind a freshly constructed simulator (called by the ForgeSimulator
+ * constructor). Warns, once per process, when another simulator is still
+ * live: forge-sim binds one simulator per process, and the earlier one's
+ * app code now reaches this one.
+ */
+export function bindNewSimulator(sim: ForgeSimulator): void {
+  if (!warnedSecondLive && [...liveSimulators].some((s) => s !== sim)) {
+    warnedSecondLive = true;
+    console.warn(
+      '[forge-sim] A second simulator was constructed while an earlier one is still live. ' +
+      'forge-sim binds one simulator per process: the real @forge/* packages reach whichever ' +
+      'simulator was bound last, so app code deployed into the earlier simulator now talks to ' +
+      'this one. Call sim.stop() on a simulator before constructing the next, or keep one ' +
+      'simulator per test file. (Reported once per process.)',
+    );
+  }
+  liveSimulators.add(sim);
+  setSimulator(sim);
+}
+
+/**
+ * Release a simulator (called by `sim.stop()`). When it is the bound one,
+ * the backend I/O seam and the bridge are detached, so a late call from
+ * its app code fails naming the stop instead of landing in a dead store,
+ * and `getSimulator()` throws until the next simulator is constructed.
+ * A simulator that another one has since superseded is only forgotten:
+ * the live one keeps the seams.
+ *
+ * `__forge_runtime__` stays installed: the real packages read it while
+ * their module bodies evaluate (see src/runtime/seam-registry.ts,
+ * `when: 'import'`), so it must never be absent. Outside any invocation it
+ * describes nothing but defaults.
+ */
+export function unbindSimulator(sim: ForgeSimulator): void {
+  liveSimulators.delete(sim);
+  if ((globalThis as any)[SIM_KEY] !== sim) return;
+  delete (globalThis as any)[SIM_KEY];
+  uninstallForgeFetch();
+  detachBridgeSimulator(sim);
+}
+
+/** True while `sim` has been constructed and not stopped. */
+export function isLiveSimulator(sim: ForgeSimulator): boolean {
+  return liveSimulators.has(sim);
+}
+
+/**
  * Get the active simulator instance (called by shim modules).
  */
 export function getSimulator(): ForgeSimulator {
   const sim = (globalThis as any)[SIM_KEY];
   if (!sim) {
     throw new Error(
-      'forge-sim: No simulator instance set. Call setSimulator() before loading app code.'
+      'forge-sim: no live simulator. Construct one with createSimulator() before loading app code; ' +
+      'a stopped simulator is unbound by sim.stop().'
     );
   }
   return sim;

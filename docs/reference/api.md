@@ -280,7 +280,9 @@ Reset all state (KVS, queues, resolvers, UI, logs) **including module wiring**: 
 ```typescript no-check
 sim.stop(): Promise<void>
 ```
-Stop all background services (MySQL server). Call when done.
+Stop all background services (MySQL server) and release what the simulator put in the process: the environment variables a deploy injected into `process.env` go back to their prior values, the seams the real `@forge/*` packages call are detached (a late call from this simulator's app code rejects with "no live simulator … has been stopped" instead of landing in a dead store), the bridge call log is cleared, and `getSimulator()` throws until the next simulator is constructed. Call it when done.
+
+**One live simulator per process.** The seams are process globals, so they belong to whichever simulator bound them last: its constructor, its `deploy()` (with or without UI resources) and its `ui.render()` all bind it. Constructing a second simulator while an earlier one is still live warns once per process, because app code deployed into the earlier one now reaches the new one. Stop a simulator before constructing the next, or keep one per test file; stopping a simulator that another has since superseded releases only its own variables and leaves the live one bound.
 
 ```typescript no-check
 sim.getManifest(): ParsedManifest | null

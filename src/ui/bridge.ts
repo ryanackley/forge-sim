@@ -511,7 +511,22 @@ export function connectSimulator(sim: ForgeSimulator): void {
 }
 
 function attachSimulator(sim: ForgeSimulator): void {
+  // The call log belongs to the attached simulator: a different one
+  // starts with an empty log, not with every earlier simulator's calls.
+  if (simulator !== sim) bridgeCalls.length = 0;
   simulator = sim;
+}
+
+/**
+ * Detach a stopped simulator. Only when it is the attached one: a
+ * simulator that another has since replaced leaves the live one alone.
+ * Afterwards every bridge command rejects with the host's "No simulator
+ * connected" until the next simulator attaches.
+ */
+export function detachBridgeSimulator(sim: ForgeSimulator): void {
+  if (simulator !== sim) return;
+  simulator = null;
+  bridgeCalls.length = 0;
 }
 
 /**

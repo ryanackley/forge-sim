@@ -897,7 +897,7 @@ unbind(); // stop listening
 
 ## Tips
 
-**One simulator per `describe` block.** Create in `beforeAll`, stop in `afterAll`. This keeps tests isolated while sharing the deploy overhead.
+**One simulator per `describe` block, and one live at a time.** Create in `beforeAll`, stop in `afterAll`. This keeps tests isolated while sharing the deploy overhead. The seams the real `@forge/*` packages call are process globals, so they belong to whichever simulator bound them last; constructing a second simulator while the first is still live warns (once per process), since the first one's app code now reaches the second. Vitest runs each file in its own worker, so files never share a simulator; inside a file, stop before you construct the next.
 
 **Use `sim.sql.start()` only when needed.** It launches an embedded MySQL process. If your app doesn't use `@forge/sql`, skip it; tests will be faster.
 
@@ -924,7 +924,7 @@ const item = await sim.kvs.get('item:123');
 expect(item).toBeUndefined();
 ```
 
-**`sim.stop()` cleans up everything.** It stops the MySQL process, clears state, and resets the global simulator reference. Always call it in `afterAll`.
+**`sim.stop()` cleans up everything.** It stops the MySQL process, restores the `process.env` keys a deploy injected, detaches the seams (a late call from the stopped simulator's app code rejects naming the stop), clears the bridge call log and resets the global simulator reference. Always call it in `afterAll`; a test that forgets leaves the next simulator inheriting the earlier app's variables.
 
 ---
 

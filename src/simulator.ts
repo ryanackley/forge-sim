@@ -7,7 +7,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { setSimulator } from './shims/globals.js';
+import { setSimulator, bindNewSimulator, unbindSimulator } from './shims/globals.js';
 import { runWithInvocationRuntime, type InvocationRuntimeInfo } from './runtime/forge-runtime.js';
 import { UnifiedKVS } from './kvs.js';
 import { SimulatedQueue } from './queue.js';
@@ -254,8 +254,8 @@ export class ForgeSimulator {
       }
     }
 
-    // Auto-wire as the active global simulator
-    setSimulator(this);
+    // Auto-wire as the active global simulator (warns if another is live)
+    bindNewSimulator(this);
   }
 
   // ── Manifest Loading ────────────────────────────────────────────────────
@@ -1691,6 +1691,14 @@ export class ForgeSimulator {
    * unhandled ForgeSQLError ("connection is in closed state") that the test
    * runner can't attribute to anything. If invocations are still stuck
    * after the drain window, stop() warns and proceeds.
+   *
+   * Then releases what this simulator put in the process: the environment
+   * variables a deploy injected into process.env go back to their prior
+   * values, and if this is the bound simulator the seams are detached, so
+   * a late call from its app code fails naming the stop, the bridge call
+   * log is cleared, and getSimulator() throws until the next simulator is
+   * constructed. A simulator another one has superseded releases only its
+   * own variables.
    */
   async stop(): Promise<void> {
     try {
@@ -1703,6 +1711,8 @@ export class ForgeSimulator {
     }
     this.objectStore.stop();
     await this.sql.stop();
+    this.variables.reset();
+    unbindSimulator(this);
   }
 }
 
