@@ -676,7 +676,7 @@ Features beyond individual APIs.
 | Product API mock + real proxy | ✅ | `product-api-proxy.test.ts` | Route-level mock priority |
 | OAuth authentication | ✅ | `credentials.test.ts` | PAT + OAuth 2.0 |
 | Persistent state (KVS) | ✅ | `persistence.test.ts` | Save/restore on exit/start |
-| Persistent state (SQL) | ✅ | `persistence.test.ts`, `persistence-okr.test.ts` | MySQL dump/restore |
+| Persistent state (SQL) | ✅ | `persistence.test.ts`, `persistence-okr.test.ts` | Lossless dump of tables and views, replayed statement by statement; a failing statement fails the boot |
 | Persistent state (Entities) | ✅ | `persistence.test.ts` | |
 | Concurrent queue processing | ✅ | `concurrency.test.ts` | Concurrency keys, parallel execution |
 | Multi-module UI isolation | ✅ | `dual-panel.test.ts` | Separate ForgeDoc trees per module |

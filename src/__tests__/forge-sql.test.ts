@@ -224,6 +224,22 @@ describe('SimulatedForgeSQL', () => {
       expect(sim.sql.port).toBeGreaterThan(0);
     });
 
+    it('drops views and routines too, so a redeploy can recreate them', async () => {
+      await sim.sql.query('CREATE TABLE IF NOT EXISTS reset_base (id INT PRIMARY KEY)');
+      await sim.sql.query('CREATE VIEW reset_view AS SELECT id FROM reset_base');
+      await sim.sql.query('CREATE PROCEDURE reset_proc() SELECT 1');
+      await sim.sql.reset();
+      const left = await sim.sql.query<{ n: number }>(
+        "SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'forge_app') + " +
+        "(SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = 'forge_app') AS n",
+      );
+      expect(Number(left[0].n)).toBe(0);
+      // The next deploy's migration would run exactly this.
+      await sim.sql.query('CREATE TABLE reset_base (id INT PRIMARY KEY)');
+      await sim.sql.query('CREATE VIEW reset_view AS SELECT id FROM reset_base');
+      await sim.sql.reset();
+    });
+
     it('sim.reset() also drops SQL tables', async () => {
       // Top-level sim.reset should propagate to SQL.
       await sim.sql.query('CREATE TABLE IF NOT EXISTS reset_top (id INT PRIMARY KEY)');

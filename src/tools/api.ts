@@ -365,8 +365,12 @@ export function createApiHandler(
           const schema: Record<string, any[]> = {};
           for (const row of tables) {
             const tableName = Object.values(row)[0];
-            const columns = await sim.sql.query(`DESCRIBE ${tableName}`);
-            schema[tableName] = columns;
+            try {
+              schema[tableName] = await sim.sql.query(`DESCRIBE \`${tableName}\``);
+            } catch (err: any) {
+              // A view over a dropped table: name it, keep the listing.
+              schema[tableName] = [{ error: err.message }];
+            }
           }
           return json(res, schema);
         } catch (err: any) {

@@ -1677,7 +1677,7 @@ export class ForgeSimulator {
     this.manifest = null;
     this.logs.length = 0;
     this.consoleLogs.length = 0;
-    // SQL: drop all tables but keep the server running.
+    // SQL: drop every view, table and routine but keep the server running.
     await this.sql.reset();
   }
 
@@ -1856,8 +1856,8 @@ export { setSimulator };
 export { getSimulator } from './shims/globals.js';
 export type { ParsedManifest } from './manifest.js';
 export type { ConsoleLine } from './console-capture.js';
-export { SimulatedForgeSQL } from './forge-sql.js';
-export type { ForgeSQLOptions } from './forge-sql.js';
+export { SimulatedForgeSQL, SqlRestoreError } from './forge-sql.js';
+export type { ForgeSQLOptions, SqlRestoreSummary } from './forge-sql.js';
 /** @deprecated Use UnifiedKVS instead */
 export { UnifiedKVS as SimulatedEntityStore } from './kvs.js';
 export type { EntitySchema, IndexDefinition, StoredEntry } from './kvs.js';

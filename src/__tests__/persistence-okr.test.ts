@@ -101,8 +101,6 @@ describe('Persistence Roundtrip: OKR Tracker', () => {
     const sqlDump = await readFile(join(stateDir, 'sql.dump'), 'utf-8');
     expect(sqlDump).toContain('CREATE TABLE');
     expect(sqlDump).toContain('Ship Forge Sim v1');
-    expect(sqlDump).toContain('USE forge_app');
-    expect(sqlDump).toContain('SET foreign_key_checks = 0');
   }, 60_000);
 
   it('Phase 2: fresh simulator, restore state, verify data', async () => {

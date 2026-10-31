@@ -5,8 +5,8 @@
 export { ForgeSimulator, createSimulator } from './simulator.js';
 export type { LoadAuthResult, UnloadAuthResult, LogEntry } from './simulator.js';
 export type { ConsoleLine } from './console-capture.js';
-export { SimulatedForgeSQL } from './forge-sql.js';
-export type { ForgeSQLOptions } from './forge-sql.js';
+export { SimulatedForgeSQL, SqlRestoreError } from './forge-sql.js';
+export type { ForgeSQLOptions, SqlRestoreSummary } from './forge-sql.js';
 /** @deprecated Use UnifiedKVS instead */
 export { UnifiedKVS as SimulatedEntityStore } from './kvs.js';
 export { FunctionRegistry } from './function-registry.js';

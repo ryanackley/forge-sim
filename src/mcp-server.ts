@@ -1456,11 +1456,16 @@ server.tool(
       const tables = await sim.sql.query<Record<string, string>>('SHOW TABLES');
       const tableNames = tables.map((row) => Object.values(row)[0]);
 
-      // Get column counts for each
-      const schema: { name: string; columns: number }[] = [];
+      // Get column counts for each. A view whose table was dropped cannot
+      // be described; report it instead of failing the whole listing.
+      const schema: { name: string; columns?: number; error?: string }[] = [];
       for (const name of tableNames) {
-        const cols = await sim.sql.query(`DESCRIBE \`${name}\``);
-        schema.push({ name, columns: cols.length });
+        try {
+          const cols = await sim.sql.query(`DESCRIBE \`${name}\``);
+          schema.push({ name, columns: cols.length });
+        } catch (err) {
+          schema.push({ name, error: err instanceof Error ? err.message : String(err) });
+        }
       }
 
       return {

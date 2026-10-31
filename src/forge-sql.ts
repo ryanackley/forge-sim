@@ -10,6 +10,8 @@
 
 import { createDB } from 'mysql-memory-server';
 import mysql from 'mysql2/promise';
+import { readFile } from 'node:fs/promises';
+import { splitDumpStatements } from './sql-dump.js';
 
 /**
  * The error body Forge SQL answers with, which the real `@forge/sql` turns
@@ -99,7 +101,7 @@ export interface ForgeSQLOptions {
   dbName?: string;
   /** Log level for mysql-memory-server */
   logLevel?: 'LOG' | 'WARN' | 'ERROR';
-  /** Path to SQL file to execute on startup (for restoring state) */
+  /** Path to a SQL dump to replay on startup (for restoring state) */
   initSQLFilePath?: string;
 }
 
@@ -110,11 +112,56 @@ interface MySQLMemoryDB {
   stop: () => Promise<void>;
 }
 
+/** What `restoreFromFile` replayed. */
+export interface SqlRestoreSummary {
+  file: string;
+  statements: number;
+  tables: number;
+  views: number;
+}
+
+/**
+ * A statement of the dump failed on replay. The restore stops there and
+ * the server is stopped, so nothing half-restored can be queried: the
+ * schema either comes back whole or the boot fails with the statement and
+ * the database's error in hand.
+ */
+export class SqlRestoreError extends Error {
+  readonly file: string;
+  readonly statementIndex: number;
+  readonly statementCount: number;
+  readonly statement: string;
+  readonly debug?: ForgeSqlErrorBody['debug'];
+  constructor(args: {
+    file: string; statementIndex: number; statementCount: number; statement: string; cause: unknown;
+  }) {
+    const body = toForgeSqlError(args.cause);
+    const detail = body.debug ? `${body.debug.code}: ${body.debug.sqlMessage}` : body.message;
+    super(
+      `SQL restore failed at statement ${args.statementIndex + 1} of ${args.statementCount} in ${args.file}: ` +
+      `${detail}\n  ${abbreviateStatement(args.statement)}\n` +
+      `Nothing was restored and the SQL server was stopped. Fix the dump, or delete it to start from an empty database.`,
+    );
+    this.name = 'SqlRestoreError';
+    this.file = args.file;
+    this.statementIndex = args.statementIndex;
+    this.statementCount = args.statementCount;
+    this.statement = args.statement;
+    this.debug = body.debug;
+  }
+}
+
+function abbreviateStatement(statement: string): string {
+  const oneLine = statement.replace(/\s+/g, ' ').trim();
+  return oneLine.length > 200 ? `${oneLine.slice(0, 200)}…` : oneLine;
+}
+
 export class SimulatedForgeSQL {
   private db: MySQLMemoryDB | null = null;
   private pool: mysql.Pool | null = null;
   private options: ForgeSQLOptions;
   private _starting: Promise<void> | null = null;
+  private _restored: SqlRestoreSummary | null = null;
 
   constructor(options: ForgeSQLOptions = {}) {
     this.options = {
@@ -125,11 +172,18 @@ export class SimulatedForgeSQL {
   }
 
   /**
-   * Set the SQL file to execute on startup (for restoring persisted state).
-   * Must be called before start().
+   * Set the SQL dump to replay on startup (for restoring persisted state).
+   * Must be called before start(). The replay runs statement by statement
+   * over a connection before start() resolves; a failing statement makes
+   * start() throw a `SqlRestoreError` naming it.
    */
   setInitSQLFilePath(path: string): void {
     this.options.initSQLFilePath = path;
+  }
+
+  /** What the startup replay restored, once start() has run with a dump set. */
+  get restored(): SqlRestoreSummary | null {
+    return this._restored;
   }
 
   /**
@@ -141,8 +195,11 @@ export class SimulatedForgeSQL {
     if (this._starting) return this._starting;
 
     this._starting = this._doStart();
-    await this._starting;
-    this._starting = null;
+    try {
+      await this._starting;
+    } finally {
+      this._starting = null;
+    }
   }
 
   private async _doStart(): Promise<void> {
@@ -151,12 +208,9 @@ export class SimulatedForgeSQL {
       dbName: this.options.dbName,
       logLevel: this.options.logLevel,
     };
-    if (this.options.initSQLFilePath) {
-      createOpts.initSQLFilePath = this.options.initSQLFilePath;
-    }
     this.db = await createDB(createOpts) as unknown as MySQLMemoryDB;
 
-    this.pool = mysql.createPool({
+    const pool = mysql.createPool({
       host: '127.0.0.1',
       port: this.db.port,
       user: this.db.username,
@@ -175,10 +229,66 @@ export class SimulatedForgeSQL {
     // connection as it opens — the listener goes on BEFORE the first query,
     // or the pool's first connection (the one most tests run on) keeps the
     // default and enforces them — and globally so later connections inherit it.
-    (this.pool as unknown as NodeJS.EventEmitter).on('connection', (conn: mysql.PoolConnection) => {
+    (pool as unknown as NodeJS.EventEmitter).on('connection', (conn: mysql.PoolConnection) => {
       conn.query('SET FOREIGN_KEY_CHECKS = 0');
     });
-    await this.pool.query('SET GLOBAL FOREIGN_KEY_CHECKS = 0');
+    await pool.query('SET GLOBAL FOREIGN_KEY_CHECKS = 0');
+
+    // Replay the persisted dump before anyone can query: `this.pool` is
+    // assigned last, so a concurrent caller waits on `_starting` and sees
+    // either the whole restored schema or the failure.
+    if (this.options.initSQLFilePath) {
+      try {
+        this._restored = await this.restoreFromFile(this.options.initSQLFilePath);
+      } catch (err) {
+        await pool.end();
+        await this.db.stop();
+        this.db = null;
+        throw err;
+      }
+    }
+
+    this.pool = pool;
+  }
+
+  /**
+   * Replay a dump written by `dumpDatabase` (see `src/sql-dump.ts` for the
+   * format) statement by statement on one connection, with foreign-key
+   * checks off so tables can be created in any order. Stops at the first
+   * failing statement and throws a `SqlRestoreError` that names it; the
+   * caller decides what to do with the half-restored database (startup
+   * stops the server).
+   */
+  async restoreFromFile(file: string): Promise<SqlRestoreSummary> {
+    if (!this.db?.port) throw new Error('SQL server not running');
+    const statements = splitDumpStatements(await readFile(file, 'utf-8'));
+    const conn = await mysql.createConnection({
+      host: '127.0.0.1',
+      port: this.db.port,
+      user: this.db.username,
+      database: this.db.dbName,
+      multipleStatements: false,
+    });
+    let tables = 0;
+    let views = 0;
+    try {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+      for (let i = 0; i < statements.length; i++) {
+        const statement = statements[i];
+        try {
+          await conn.query(statement);
+        } catch (cause) {
+          throw new SqlRestoreError({
+            file, statementIndex: i, statementCount: statements.length, statement, cause,
+          });
+        }
+        if (/^CREATE TABLE\b/i.test(statement)) tables++;
+        else if (/^CREATE\b[^\n]*\bVIEW\b/i.test(statement)) views++;
+      }
+    } finally {
+      await conn.end();
+    }
+    return { file, statements: statements.length, tables, views };
   }
 
   /**
@@ -301,7 +411,10 @@ export class SimulatedForgeSQL {
   }
 
   /**
-   * Drop every table in the app database, leaving an empty schema.
+   * Drop every view, table and routine in the app database, leaving an
+   * empty schema (the triggers go with their tables). Views go first: a
+   * `DROP TABLE` on a view errors, and a view left behind makes the next
+   * deploy's `CREATE VIEW` migration fail where a fresh install would not.
    *
    * Used by `simulator.reset()` to clear SQL state without paying the cost
    * of stopping and restarting the MySQL server (which is expensive — the
@@ -314,19 +427,28 @@ export class SimulatedForgeSQL {
     if (!this.pool) return;
     const dbName = this.options.dbName;
     const [rows] = await this.pool.query<any[]>(
-      'SELECT table_name FROM information_schema.tables WHERE table_schema = ?',
+      `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = ?
+       ORDER BY table_type = 'VIEW' DESC, table_name`,
       [dbName],
     );
-    if (!Array.isArray(rows) || rows.length === 0) return;
+    const [routineRows] = await this.pool.query<any[]>(
+      'SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema = ?',
+      [dbName],
+    );
+    const objects = [...(Array.isArray(rows) ? rows : []), ...(Array.isArray(routineRows) ? routineRows : [])];
+    if (objects.length === 0) return;
 
     const conn = await this.pool.getConnection();
     try {
       await conn.query('SET FOREIGN_KEY_CHECKS = 0');
-      for (const row of rows) {
-        const tableName = (row as any).TABLE_NAME ?? (row as any).table_name;
-        if (typeof tableName !== 'string') continue;
+      for (const row of objects) {
+        const r = row as Record<string, unknown>;
+        const name = r.TABLE_NAME ?? r.table_name ?? r.ROUTINE_NAME ?? r.routine_name;
+        const type = String(r.TABLE_TYPE ?? r.table_type ?? r.ROUTINE_TYPE ?? r.routine_type ?? '');
+        if (typeof name !== 'string') continue;
+        const kind = type === 'VIEW' ? 'VIEW' : type === 'PROCEDURE' ? 'PROCEDURE' : type === 'FUNCTION' ? 'FUNCTION' : 'TABLE';
         // Backtick-quote the identifier to handle reserved words / unusual names.
-        await conn.query(`DROP TABLE IF EXISTS \`${tableName}\``);
+        await conn.query(`DROP ${kind} IF EXISTS \`${name}\``);
       }
     } finally {
       // Note: FK checks stay disabled — that's the steady-state TiDB-parity
@@ -358,7 +480,7 @@ export class SimulatedForgeSQL {
   }
 
   /**
-   * Execute raw multi-statement SQL (for restoring dumps).
+   * Execute raw multi-statement SQL (test setup, seeding).
    * Creates a separate connection with multipleStatements enabled.
    */
   async executeMultiStatement(sql: string): Promise<void> {

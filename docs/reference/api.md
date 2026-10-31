@@ -275,7 +275,7 @@ By default, each scheduled trigger fires **once at deploy time**. This mirrors r
 ```typescript no-check
 sim.reset(): Promise<void>
 ```
-Reset all state (KVS, queues, resolvers, UI, logs) **including module wiring**: consumer registrations and entity schemas are torn down, so call `deploy()` again afterwards. It's async (SQL table drops are FK-aware and must be awaited); an unawaited reset can race the next deploy's migrations. Does not stop the SQL server.
+Reset all state (KVS, queues, resolvers, UI, logs) **including module wiring**: consumer registrations and entity schemas are torn down, so call `deploy()` again afterwards. It's async (the SQL schema is emptied, views first, then tables, then routines, with FK checks off, and that must be awaited); an unawaited reset can race the next deploy's migrations. Does not stop the SQL server.
 
 ```typescript no-check
 sim.stop(): Promise<void>
@@ -709,7 +709,9 @@ sim.sql.executeMultiStatement(sql: string): Promise<void>    // For dumps/migrat
 sim.sql.createFetchFunction(): FetchFunction  // Returns the __fetchProduct shim
 sim.sql.getConnectionConfig(): { host, port, user, database }
 
-sim.sql.setInitSQLFilePath(path: string): void  // Run SQL file on first start
+sim.sql.setInitSQLFilePath(path: string): void  // Replay a sql.dump on first start (throws SqlRestoreError on a failing statement)
+sim.sql.restored: SqlRestoreSummary | null      // { file, statements, tables, views } once that replay ran
+sim.sql.restoreFromFile(path: string): Promise<SqlRestoreSummary>  // Replay a dump into the running server
 ```
 
 ```typescript
@@ -721,6 +723,8 @@ const rows = await sim.sql.query('SELECT * FROM users WHERE active = ?', [true])
 ### Errors
 
 A failing statement answers with Forge's error envelope on every surface, never the raw MySQL error: the app's `@forge/sql` throws a `ForgeSQLAPIError` with `code: 'SQL_EXECUTION_ERROR'`, `message: 'Unknown SQL execution error'`, a `suggestion`, and the native error under `context.debug` (`{ code: 'ER_DUP_ENTRY', errno, sqlMessage, sqlState }`), so the documented `error.code === errorCodes.SQL_EXECUTION_ERROR` branch and the `debug.code` check work as on Forge ([error handling](https://developer.atlassian.com/platform/forge/storage-reference/sql-handling-errors/)). A driver timeout is `QUERY_TIMED_OUT`. `sim.sql.query()` throws a `ForgeSqlError` carrying the same `code`, `suggestion` and `debug`, with the native message in `.message`; MCP `forge_sql_execute` and the dev-tools query route print the same fields.
+
+**Persistence.** `saveState()` writes the schema and data as a `sql.dump` (`src/sql-dump.ts`): every base table (`SHOW CREATE TABLE`, then chunked INSERTs) and then every view, in dependency order, one statement per line ending in `;`. Values round-trip losslessly: JSON columns are dumped as their own JSON text (a scalar `"x"`, `42`, `true` or `null` stays that scalar), BIGINT as a string so no digit is rounded through a JS number, temporal columns as literals, and a `DEFAULT CURRENT_TIMESTAMP` column keeps its stored value rather than being re-stamped; only `VIRTUAL`/`STORED` generated columns are left out. `loadState()` starts the server and replays the dump statement by statement over a connection, FK checks off, before it returns, so a deploy's migrations see the restored schema. A failing statement throws a `SqlRestoreError` naming the statement number, its text and the database's error, and stops the server: a restore either comes back whole or fails where you can see it, never as a schema that looks fine until a query hits the missing table. Procedures, functions and triggers are not persisted: Forge SQL runs on TiDB, which has none.
 
 ---
 

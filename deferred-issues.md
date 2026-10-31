@@ -227,6 +227,18 @@ A fix must decide between enforcing the documented list, warning, or a
 strict mode, given that the audit patterns behind the trigger statements are
 not published.
 
+Update 2026-10-31: the dump now round-trips JSON, BIGINT and
+`DEFAULT CURRENT_TIMESTAMP` values and views, and the restore replays over
+a connection and fails the boot on an error (`src/sql-dump.ts`,
+`SimulatedForgeSQL.restoreFromFile`). Query results are still mysql2's
+native types, so the value half of this item stands. One more statement
+class belongs to the policy half: `CREATE PROCEDURE`, `CREATE FUNCTION` and
+`CREATE TRIGGER` succeed in the sim's MySQL but have no equivalent on TiDB
+(https://docs.pingcap.com/tidb/stable/mysql-compatibility/ lists stored
+routines, triggers and events as unsupported), and the sim neither rejects
+them nor persists them (`sql.reset()` does drop them). The policy fix
+should reject them the way Forge's parser would.
+
 ## Manifest edits during `forge-sim dev` reach the simulator but not the routers
 
 A save-triggered redeploy re-reads `manifest.yml` and loads it into the simulator (module routing, remotes, entity schemas, providers, function kinds), but the web-trigger router (`createWebTriggerHandler` in `src/web-trigger.ts`, built once at boot from the boot manifest's `webTriggers`), the Tools API handler (`createApiHandler` in `src/tools/api.ts`, given the boot manifest), the Vite module pages and the startup banner keep the manifest the server booted with. A web trigger or UI module added mid-session is invisible until a restart, while a function added to an existing module works. `forge tunnel` does not apply manifest changes at all (a redeploy is required), so neither half is parity today. A fix must decide between keeping the boot manifest everywhere and printing "manifest changed, restart to apply" (tunnel parity), or applying the fresh manifest everywhere (routers read `sim.getManifest()` instead of a captured copy, module pages regenerate). Left when the dev path was moved onto `deploy()`, which only changed how the backend is loaded.

@@ -27,7 +27,7 @@ import { deploy, extractEntryScripts, type DeployResult } from './deployer.js';
 import { printManifestWarnings } from './manifest-validation.js';
 import { createDevServer } from './dev-server.js';
 import { parseManifest, type ParsedManifest, type ManifestUIModule, BACKGROUND_SCRIPT_TYPES, getCompatibleBackgroundScripts } from './manifest.js';
-import { saveState, loadState, getSQLDumpPath, clearState, claimStateLock, ownsStateLock, releaseStateLock } from './persistence.js';
+import { saveState, loadState, clearState, claimStateLock, ownsStateLock, releaseStateLock } from './persistence.js';
 import { buildDefaultContext, buildForgeContext, contextFlagForModuleType, type RenderContextOptions } from './context.js';
 import { createWebTriggerHandler } from './web-trigger.js';
 import { startTypeCheckWatch, type TypeCheckWatcher } from './type-checker.js';
@@ -1536,18 +1536,16 @@ export async function devCommand(options: DevCommandOptions) {
   // deploy: it fires the scheduled triggers, and on Forge those run against
   // the installation's stored data. Restoring after them would hand each
   // trigger an empty store and then overwrite its writes with the snapshot.
-  // SQL is restored by MySQL itself from the dump (initSQLFilePath), which
-  // must be set before deploy lazily starts it.
-  const sqlDumpPath = await getSQLDumpPath(stateDir);
-  if (sqlDumpPath) {
-    sim.sql.setInitSQLFilePath(sqlDumpPath);
-    // Read table count for logging
-    const { readFileSync } = await import('node:fs');
-    const dump = readFileSync(sqlDumpPath, 'utf-8');
-    const tableCount = (dump.match(/CREATE TABLE/gi) || []).length;
-    console.log(`  📂 Restoring SQL state (${tableCount} tables) on MySQL boot`);
+  // A sql.dump starts MySQL here and replays into it; a statement that
+  // fails ends the boot, since a partial schema would look fine until a
+  // query hit the missing table.
+  try {
+    await loadState(sim, stateDir);
+  } catch (err: any) {
+    console.error(`  ❌ ${err.message}`);
+    console.error(`  Run \`forge-sim dev --clean\` to discard the persisted state.`);
+    process.exit(1);
   }
-  await loadState(sim, stateDir);
 
   // Set the global simulator instance so that @forge/* shims
   // (loaded via our module hooks) can register handlers directly

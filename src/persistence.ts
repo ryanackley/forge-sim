@@ -15,13 +15,16 @@
  * a write. A database with no tables removes the dump, since every table
  * was dropped.
  *
- * SQL restore uses mysql-memory-server's initSQLFilePath option so state
- * is loaded during MySQL boot — before app migrations run. The dump file
- * is wrapped with USE + foreign_key_checks to handle table dependencies.
+ * SQL restore replays the dump statement by statement over a connection
+ * as the server starts (`SimulatedForgeSQL.restoreFromFile`), so a failing
+ * statement fails the boot with the statement and the database's error in
+ * hand instead of leaving a silently partial schema. loadState starts the
+ * SQL server when a dump exists, so the replay is done before deploy runs
+ * the app's migrations.
  *
  * Usage:
  *   await saveState(sim, stateDir);   // on shutdown
- *   await loadState(sim, stateDir);   // on startup, BEFORE deploy (SQL via initSQLFilePath)
+ *   await loadState(sim, stateDir);   // on startup, BEFORE deploy
  */
 
 import { readFile, access } from 'node:fs/promises';
@@ -186,19 +189,8 @@ export async function saveState(
       });
 
       if (rawDump.trim().length > 0) {
-        // Wrap with USE database + foreign key safety for initSQLFilePath restore
-        const wrappedDump = [
-          `USE ${connConfig.database};`,
-          `SET foreign_key_checks = 0;`,
-          rawDump,
-          `SET foreign_key_checks = 1;`,
-        ].join('\n');
-
-        writeFileSync(join(stateDir, SQL_FILE), wrappedDump);
-        if (verbose) {
-          const tableCount = (rawDump.match(/CREATE TABLE/gi) || []).length;
-          console.log(`  💾 Saved SQL dump (${tableCount} tables)`);
-        }
+        writeFileSync(join(stateDir, SQL_FILE), rawDump);
+        if (verbose) console.log(`  💾 Saved SQL dump (${describeSqlObjects(rawDump)})`);
       } else {
         // Every table was dropped: a stale dump would bring them back.
         rmSync(join(stateDir, SQL_FILE), { force: true });
@@ -217,8 +209,10 @@ export async function saveState(
  *
  * Call it BEFORE deploy: a deploy fires the scheduled triggers, and on Forge
  * those run against the installation's stored data, not an empty store.
- * SQL restore happens via initSQLFilePath — call getSQLDumpPath() and pass
- * it to sim.sql.setInitSQLFilePath() BEFORE sql.start().
+ * When a `sql.dump` exists the SQL server is started here and the dump
+ * replayed into it; a statement that fails throws a `SqlRestoreError`
+ * (the server is stopped again), so a boot never continues on a partial
+ * schema.
  */
 export async function loadState(sim: ForgeSimulator, stateDir: string): Promise<boolean> {
   let restored = false;
@@ -270,10 +264,29 @@ export async function loadState(sim: ForgeSimulator, stateDir: string): Promise<
     // No web-triggers.json — nothing to restore.
   }
 
-  // SQL restore is handled via initSQLFilePath — configured before deploy
-  // in dev-command.ts. No action needed here.
+  // ── SQL (sql.dump) ───────────────────────────────────────────────────
+  const sqlPath = await getSQLDumpPath(stateDir);
+  if (sqlPath) {
+    sim.sql.setInitSQLFilePath(sqlPath);
+    await sim.sql.start();
+    restored = true;
+    const summary = sim.sql.restored;
+    if (summary) {
+      const parts = [`${summary.tables} table${summary.tables === 1 ? '' : 's'}`];
+      if (summary.views > 0) parts.push(`${summary.views} view${summary.views === 1 ? '' : 's'}`);
+      console.log(`  📂 Restored SQL state (${parts.join(', ')})`);
+    }
+  }
 
   return restored;
+}
+
+function describeSqlObjects(dump: string): string {
+  const tables = (dump.match(/^CREATE TABLE\b/gim) || []).length;
+  const views = (dump.match(/^CREATE\b.*\bVIEW\b/gim) || []).length;
+  const parts = [`${tables} table${tables === 1 ? '' : 's'}`];
+  if (views > 0) parts.push(`${views} view${views === 1 ? '' : 's'}`);
+  return parts.join(', ');
 }
 
 /**
@@ -286,7 +299,7 @@ export function clearState(stateDir: string): void {
 }
 
 /**
- * Get the SQL dump file path if it exists (for initSQLFilePath).
+ * Get the SQL dump file path if it exists.
  */
 export async function getSQLDumpPath(stateDir: string): Promise<string | undefined> {
   const sqlPath = join(stateDir, SQL_FILE);
