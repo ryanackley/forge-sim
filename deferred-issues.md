@@ -267,3 +267,20 @@ deploys until `.forge-sim/bundles` is removed. Left because the fix touches the 
 decide whether to store inputs and entries relative to the app dir (and resolve on read) or to
 fold the absolute app dir into the key so a moved copy simply misses. `i18n-manifest.test.ts`
 works around it by not copying `.forge-sim`.
+
+## The client-side lint rules `forge deploy` runs are not run at deploy
+
+`forge deploy` runs `forge lint`'s client-side rules first and stops on an error; the sim's
+deploy gate is only the `@forge/manifest` validator (`src/manifest-validation.ts`). So three
+things lint rejects deploy clean and work here: a function with `timeoutSeconds` used by a UI
+module (only consumers and scheduled triggers may set one), a function shared between a
+consumer and another module, and `@forge/sql` imported without a `sql` module. Lint also warns
+on `@forge/llm` without an `llm` module. The rules come from `@forge/lint` (installed through
+`@forge/bundler`; `getClientSideLintersOnly` in `out/lint/lint.js` lists sixteen linters, the
+manifest-level ones overlapping the validator already run, the source-scanning ones not). Left
+because `forge lint` is one CLI call away, needs no login, and is what a developer or agent runs
+before a real deploy anyway. A fix must decide whether to run the installed linter set at deploy
+on every channel (errors as deploy errors, warnings as warnings, the declared deviations in
+`docs/reference/implementation-matrix.md` kept) or port the four source-scanning rules; whether
+the SQL seam should answer `APP_NOT_ENABLED` without `modules.sql` (unmeasured against Forge);
+and whether documented limits with no lint rule (five scheduled triggers per app) should warn.
