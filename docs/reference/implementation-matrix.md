@@ -104,7 +104,7 @@ The main backend API package. Imported by resolver/trigger/consumer functions.
 | `permissions.hasScope(scope)` | 🔇 | `shims.test.ts` | Always returns `true` |
 | `permissions.canFetchFrom(type, url)` | 🔇 | `shims.test.ts` | Always returns `true` |
 | `permissions.canLoadResource(type, url)` | 🔇 | `shims.test.ts` | Always returns `true` |
-| `i18n.getTranslations(locale, options)` | ✅ | `shims.test.ts` | Backed by I18nStore (reads `__LOCALES__/` JSON files) |
+| `i18n.getTranslations(locale, options)` | ✅ | `shims.test.ts`, `i18n-manifest.test.ts` | Real package reads `<appCodeDir>/__LOCALES__` off disk; the deploy builds that bundle from manifest `translations:` and `sim.i18n` materializes it |
 | `i18n.createTranslationFunction(locale)` | ✅ | `shims.test.ts` | Backed by I18nStore; dot-path keys, fallback chains |
 | `i18n.resetTranslationsCache()` | ✅ | `shims.test.ts` | Clears translation cache and I18nStore |
 | `createRequestStargateAsApp()` | 🔇 | — | Internal, undocumented; necessary for `@forge/api` import chain not to explode. Returns same API client |
@@ -301,7 +301,7 @@ UIKit components and hooks. The reconciler produces ForgeDoc.
 | `useIssueProperty(key, init)` | ✅ | — | Re-exported from real package; `requestJira` → bridge host → PropertyStore |
 | `useContentProperty(key, init)` | ✅ | — | Re-exported from real package; `requestConfluence` → bridge host → PropertyStore |
 | `useSpaceProperty(key, init)` | ✅ | — | Re-exported from real package; `requestConfluence` → bridge host → PropertyStore |
-| `useTranslation()` | ✅ | `bridge-features.spec.ts`, `manual-packaging.spec.ts` (e2e) | Re-exported from real package; the real i18n fetches `./__LOCALES__/*.json` page-relative — served from I18nStore by the dev server, by a `fetch` patch headless |
+| `useTranslation()` | ✅ | `i18n-manifest.test.ts`, `bridge-features.spec.ts`, `manual-packaging.spec.ts` (e2e) | Re-exported from real package; the real i18n fetches `./__LOCALES__/*.json` page-relative — the bundle built from manifest `translations:`, served by the dev server and by a `fetch` patch headless |
 | `I18nProvider` | ✅ | — | Re-exported from real package; see `useTranslation()` |
 | `useForm()` | ✅ | — | Re-exported from real package (wraps react-hook-form) |
 | `useObjectStore()` | ✅ | `object-store-bridge.test.ts` | Re-exported from real package; routes through bridge `objectStore.*` → SimulatedObjectStore |
@@ -500,9 +500,9 @@ Frontend API for Custom UI and UI Kit apps (runs in the iframe). **The real pack
 | `showFlag(options)` | ✅ | `bridge-features.test.ts`, `eval7-f7-bridge-showflag.test.ts`, `manual-packaging.spec.ts` | Real package → `callBridge('showFlag')` → browser host toast (stacking, auto-dismiss, actions, `closeFlag` by id). `id` is required by the real package. Headless: recorded, no DOM |
 | `rovo.open(payload)` | ❌ | `shim-contract-surface.test.ts` | Exported, throws not-implemented (Rovo AI agent sidebar) |
 | `rovo.isEnabled()` | ✅ | — | Returns `false` — same answer as a site without Rovo |
-| `i18n.getTranslations(locale, options)` | ✅ | e2e (see `useTranslation`) | Real package fetches `./__LOCALES__/*.json`; dev server + headless `fetch` patch answer from I18nStore (app's `__LOCALES__` dir) |
+| `i18n.getTranslations(locale, options)` | ✅ | e2e (see `useTranslation`) | Real package fetches `./__LOCALES__/*.json`; dev server + headless `fetch` patch answer from the bundle built from manifest `translations:` |
 | `i18n.createTranslationFunction(locale)` | ✅ | e2e (see `useTranslation`) | Real package; same `__LOCALES__` path |
-| `i18n.resetTranslationsCache()` | ✅ | — | Real package; next `t()` refetches `__LOCALES__` |
+| `i18n.resetTranslationsCache()` | ✅ | `i18n-manifest.test.ts` | Real package; next `t()` refetches `__LOCALES__`. The sim calls it on every deploy, `setTranslations()` and headless render |
 | `permissions` (egress/remote admin) | ❌ | — | Real shape ({ egress: get/set/deleteDomain/deleteGroup, remote: get/set }); all throw not-implemented. (The old sim-invented `permissions.check()` never existed upstream and was removed.) |
 | `FeatureFlags` class | ✅ | `bridge-protocol.test.ts` | Matches real shape (initialize/checkFlag/shutdown); every flag evaluates to its defaultValue — no flag backend in the sim. (The old lowercase `featureFlags` object never existed in real @forge/bridge and was removed.) |
 | `checkPermissions(required, runtime?)` | ✅ | `shim-contract-surface.test.ts` | Scope checks in full; external (egress URL) requirements throw not-implemented |
@@ -577,7 +577,7 @@ Product-specific bridge APIs for Jira Dashboard widgets. Answered inertly by a b
 | Package | Status | Notes |
 |---------|--------|-------|
 | `@forge/auth` | ❌ | `authorizeJiraWithFetch`, `authorizeConfluenceWithFetch`. Not intercepted by loader hooks. |
-| `@forge/i18n` | ⚠️ | Not intercepted by loader hooks; the simulator's I18nStore backs the real `@forge/bridge` i18n (page-relative `__LOCALES__` fetches, answered headless and by the dev server). Real package partially works for types/constants. |
+| `@forge/i18n` | ✅ | Runs as shipped inside `@forge/api` and `@forge/bridge`; the sim uses it itself to build the `__LOCALES__` bundle from manifest `translations:` (`src/i18n-bundle.ts`), the CLI's own helper functions. |
 | `@forge/egress` | ❌ | Egress filtering rules. Not intercepted. Not commonly imported directly by apps. |
 | `@forge/manifest` | ❌ | Manifest types. Not intercepted. Types-only usage would work at compile time. |
 | `@forge/storage` | ⚠️ | Not directly shimmed, but `@forge/api` re-exports its query types. Direct `import { storage } from '@forge/storage'` would load the real package. |

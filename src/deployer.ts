@@ -18,6 +18,14 @@ import { interceptCjsForgeRequires } from './loader/cjs-interception.js';
 import { bundleEntries, importEntry, unsimulatedForgeImports, bundledResolverDefinitions, type BundleResult, FRONTEND_ONLY_PACKAGES } from './bundler.js';
 import { parseManifest, type ParsedManifest, type ManifestFunction, type ManifestResource, type ManifestUIModule } from './manifest.js';
 import { validateManifestFile, printManifestWarnings } from './manifest-validation.js';
+import {
+  buildI18nBundle,
+  findAuthoredLocalesDirs,
+  translationsManifestSnippet,
+  I18nBundleError,
+  I18N_BUNDLE_FOLDER_NAME,
+  type I18nBundle,
+} from './i18n-bundle.js';
 import { checkAppForgeVersions, readAppForgeDeps } from './forge-package-versions.js';
 import type { ForgeSimulator } from './simulator.js';
 import { callDispatch, type ResolverDispatch } from './resolver.js';
@@ -802,6 +810,28 @@ export function wrapV1ConsumerHandler(
  * 2. For each function in the manifest, resolves the handler file and imports it
  * 3. Wires up resolvers, consumers, and triggers on the simulator
  */
+/** App dirs already warned about a hand-written `__LOCALES__` (once per process; dev redeploys on every save). */
+const warnedAuthoredLocales = new Set<string>();
+
+/**
+ * A `__LOCALES__` directory written by hand is build output Forge never
+ * reads: the CLI generates the folder from `translations:` and ships that.
+ * The sim does the same, so the authored copy is ignored — say so once,
+ * with the section that would make the locales ship.
+ */
+function warnAboutAuthoredLocales(absDir: string): void {
+  const found = findAuthoredLocalesDirs(absDir);
+  if (found.length === 0 || warnedAuthoredLocales.has(absDir)) return;
+  warnedAuthoredLocales.add(absDir);
+  console.warn(
+    `[forge-sim] Warning: ${found.join(' and ')} ignored. \`${I18N_BUNDLE_FOLDER_NAME}\` is build output: ` +
+    `forge deploy generates it from the manifest's translations: section and never reads a hand-written one, ` +
+    `so neither does forge-sim. Move the locale files out (e.g. locales/<locale>.json) and declare them:\n` +
+    `${translationsManifestSnippet()}\n` +
+    `See https://developer.atlassian.com/platform/forge/manifest-reference/translations/`,
+  );
+}
+
 export async function deploy(sim: ForgeSimulator, appDir: string, options: DeployOptions = {}): Promise<DeployResult> {
   const absDir = resolve(appDir);
   const manifestPath = join(absDir, 'manifest.yml');
@@ -900,6 +930,25 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     return finishDeploy({ loadedFunctions: [], loadedResources: [], bundle: null, scheduledTriggerFires: [], errors });
   }
 
+  // 2a. Build the i18n bundle (`__LOCALES__`) from `translations:`, the way
+  // the CLI does at deploy (src/i18n-bundle.ts). Like the backend build, a
+  // bundle the CLI would refuse deploys nothing. An app with no
+  // `translations:` ships no bundle — a hand-written `__LOCALES__` folder
+  // is not one Forge would read, so it is ignored, with a warning that
+  // names the section that does ship locales.
+  let i18nBundle: I18nBundle | null = null;
+  try {
+    i18nBundle = await buildI18nBundle(absDir, manifest);
+  } catch (err) {
+    if (!(err instanceof I18nBundleError)) throw err;
+    const errors: Array<{ functionKey: string; error: string }> = manifest.warnings
+      .filter((w) => w.level === 'error')
+      .map((w) => ({ functionKey: 'manifest', error: w.message }));
+    errors.push({ functionKey: 'translations', error: `${err.message} (forge deploy uploads nothing when the i18n bundle fails)` });
+    return finishDeploy({ loadedFunctions: [], loadedResources: [], bundle: null, scheduledTriggerFires: [], errors });
+  }
+  if (!i18nBundle) warnAboutAuthoredLocales(absDir);
+
   if (options.reset) {
     await sim.reset();
     sim.ui.reset();
@@ -934,6 +983,23 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // evaluation time. Re-reads .forge-sim/variables.json on every deploy,
   // so (like real Forge) variable changes take effect at redeploy.
   await sim.variables.inject(absDir);
+
+  // 1e. Serve the i18n bundle built in 2a: the backend reads it off disk
+  // under container.appCodeDir, the frontend fetches it page-relative, both
+  // from sim.i18n. After the reset above, so a reset deploy does not drop
+  // it, and before any app code runs, so a scheduled trigger can translate.
+  // The module titles the product would show are the default locale's
+  // values of their `i18n:` keys (i18n-info.json's `translations`).
+  sim.i18n.load(i18nBundle);
+  if (i18nBundle) {
+    const { locales, fallback } = i18nBundle.info.config;
+    console.log(` 🌐 Translations: ${locales.join(', ')} (default ${fallback.default}; ${I18N_BUNDLE_FOLDER_NAME} built from manifest translations)`);
+    for (const ui of manifest.uiModules) {
+      if (!ui.titleI18nKey) continue;
+      const translated = i18nBundle.info.translations[ui.titleI18nKey]?.[fallback.default];
+      if (translated) ui.title = translated;
+    }
+  }
 
   const loadedFunctions: string[] = [];
   const loadedResources: string[] = [];

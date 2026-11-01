@@ -48,6 +48,15 @@ let the page's next `useTranslation` fetch pick it up. Decide whether a locale
 change should also trigger a browser reload, since the real package caches
 translations per page load too.
 
+**Update 2026-11-01.** `loadFromAppDir` is gone: the `__LOCALES__` bundle is now built from
+the manifest's `translations:` on every deploy (`src/i18n-bundle.ts`), and `forge-sim dev`
+redeploys on every save under the app dir, so a locale file edit under `locales/` is rebuilt
+and served on the next request. What remains open is the browser side: the real
+`@forge/bridge` caches translations per page load, so the page still needs a reload after
+the redeploy (the dev server's redeploy broadcast may already cause one; verify in the
+browser before closing this). A hand-written `__LOCALES__` folder is now ignored with a
+warning, so edits there never had an effect to reload.
+
 ## Per-deploy heap growth that is NOT the module graph (~140–550 KB/deploy)
 
 After the CJS-output switch, bundle retention is provably closed — a heap snapshot after 40
@@ -246,3 +255,15 @@ A save-triggered redeploy re-reads `manifest.yml` and loads it into the simulato
 ## `forge-sim dev` installs its shutdown handler after the servers are up
 
 State is restored and the backend deployed (which fires the scheduled triggers) before the Vite and WebSocket servers start, but the SIGINT/SIGTERM handler that saves state is installed only after they are listening (`src/dev-command.ts`, the `cleanup` closures). A Ctrl-C during the first Vite dependency optimize, which can take a while on a cold cache, exits without a save, so whatever the boot-time triggers wrote is lost; nothing persisted earlier is harmed. Left because the handler closes over the servers it tears down. A fix must install an early handler right after the deploy (save state, release the lock, exit) and replace it once the servers exist, or restructure the boot so the servers are created before the deploy fires the triggers.
+
+## A copied app directory inherits a bundle cache that names the original's paths
+
+`.forge-sim/bundles/cache/<key>/meta.json` records every input and entry by ABSOLUTE path,
+but the cache key (`cacheKey` in `src/bundler.ts`) hashes entry paths RELATIVE to the app dir.
+Copy an app directory (cp -R, a scratch copy in a test, a CI checkout restored to another
+path) with its `.forge-sim` and the next deploy hits the cache, which hands back entries for
+the original location: `forge-sim: bundle has no entry for <copy>/src/index.ts`, and nothing
+deploys until `.forge-sim/bundles` is removed. Left because the fix touches the cache format:
+decide whether to store inputs and entries relative to the app dir (and resolve on read) or to
+fold the absolute app dir into the key so a moved copy simply misses. `i18n-manifest.test.ts`
+works around it by not copying `.forge-sim`.

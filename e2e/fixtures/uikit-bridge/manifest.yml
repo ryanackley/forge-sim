@@ -25,3 +25,10 @@ permissions:
   scopes:
     - read:jira-work
     - read:confluence-space.summary
+
+translations:
+  resources:
+    - key: en-US
+      path: locales/en-US.json
+  fallback:
+    default: en-US

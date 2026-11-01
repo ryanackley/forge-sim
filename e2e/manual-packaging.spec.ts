@@ -155,15 +155,16 @@ test.describe('Manual packaging: prebuilt UI Kit resources through forge-sim dev
     await expect(log).toContainText('rt:live', { timeout: 10_000 });
   });
 
-  test("useTranslation in a prebuilt bundle: the real package's page-relative __LOCALES__ fetches are served from the app's __LOCALES__/", async ({ page }) => {
+  test("useTranslation in a prebuilt bundle: the real package's page-relative __LOCALES__ fetches are served from the bundle built from manifest translations:", async ({ page }) => {
     await open(page, 'i18n-panel');
     await expect(page.getByText('i18n:Bonjour from a prebuilt bundle')).toBeVisible({ timeout: 20_000 });
     await expect(page.getByText('i18n:greeting')).toHaveCount(0); // not the silent key fallback
 
     const info = await page.request.get(`${server.url}/module/i18n-panel/__LOCALES__/i18n-info.json`);
-    expect(await info.json()).toEqual({ config: { locales: ['en-US', 'fr-FR'], fallback: { default: 'en-US' } } });
-    // Listed in the config but no file on disk → 404, the package's own error.
-    expect((await page.request.get(`${server.url}/module/i18n-panel/__LOCALES__/fr-FR.json`)).status()).toBe(404);
+    expect(await info.json()).toEqual({ translations: {}, config: { locales: ['en-US', 'fr-FR'], fallback: { default: 'en-US' } } });
+    expect((await page.request.get(`${server.url}/module/i18n-panel/__LOCALES__/fr-FR.json`)).status()).toBe(200);
+    // Not a locale the manifest lists → 404, the package's own error.
+    expect((await page.request.get(`${server.url}/module/i18n-panel/__LOCALES__/xx-XX.json`)).status()).toBe(404);
   });
 
   test('a rebuild on disk is picked up without restarting the dev server', async ({ page }) => {

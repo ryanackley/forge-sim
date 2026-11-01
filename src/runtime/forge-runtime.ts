@@ -196,14 +196,13 @@ export function buildForgeRuntime(sim: ForgeSimulator): ForgeRuntime {
     container: {
       runtime: manifest?.raw.app?.runtime?.name,
       // Backend i18n reads locale JSON from DISK under <appCodeDir>/__LOCALES__
-      // (api/out/api/i18n.js:8-11). The i18n store knows where that actually
-      // is — the standard Forge layout nests it under src/, and programmatic
-      // translations have to be materialized — so let it answer; fall back to
-      // the deployed app directory when it has nothing to serve.
-      ...((() => {
-        const dir = sim.i18n.i18nRootDir() ?? sim.getAppDir();
-        return dir ? { appCodeDir: dir } : {};
-      })()),
+      // (api/out/api/i18n.js:8-11). In Forge that folder is build output the
+      // CLI generates from the manifest's `translations:`, shipped beside the
+      // code; here the i18n store materializes the same bundle (built at
+      // deploy, src/i18n-bundle.ts) into a private directory and reports it.
+      // Never the app directory: a hand-written __LOCALES__ there is not
+      // something Forge would read.
+      appCodeDir: sim.i18n.i18nRootDir(),
     },
     appContext: {
       appId,

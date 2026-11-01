@@ -255,10 +255,10 @@ function installDocumentStub(): void {
 // I18nProvider effect rejects (unhandled) and `t()` silently falls back to
 // returning keys — a headless-only failure that passes untranslated.
 //
-// Our forge-bridge shim never hits this (it reads sim.i18n directly), so this
-// is only reached by PREBUILT bundles with the real package inlined. We are
-// the page here, so answer the two relative shapes from sim.i18n — the same
-// store the shim path uses — and leave every other URL to the real fetch.
+// Every frontend runs the real package (pinned or inlined), so every headless
+// render reaches this. We are the page here, so answer the two relative
+// shapes from sim.i18n — the bundle the deploy built from the manifest's
+// translations: — and leave every other URL to the real fetch.
 // Absolute URLs never match: the page-relative form is the only one the real
 // package emits and the only one a browser would resolve against the resource.
 
@@ -284,8 +284,11 @@ async function serveLocalesFile(file: string): Promise<Response> {
   if (!simulator) return json({ error: 'forge-sim bridge: No simulator connected' }, 404);
   try {
     if (file === I18N_INFO_FILE_NAME) {
-      // Real file shape is `{ config: {...} }` — the package reads `.config`.
-      return json({ config: await simulator.i18n.getI18nInfoConfig() });
+      // The file as the CLI writes it, `{ translations, config }` — the
+      // package reads `.config`. No bundle (the manifest has no
+      // translations:) is the 404 a missing static file would be.
+      const info = simulator.i18n.info;
+      return info ? json(info) : json({ error: `Not found: ${I18N_BUNDLE_FOLDER_NAME}/${file} (the manifest has no translations: section)` }, 404);
     }
     if (file.endsWith('.json')) {
       return json(await simulator.i18n.getTranslationResource(file.slice(0, -'.json'.length)));

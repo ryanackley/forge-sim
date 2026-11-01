@@ -79,3 +79,11 @@ remotes:
 permissions:
   scopes:
     - read:jira-work
+translations:
+  resources:
+    - key: en-US
+      path: locales/en-US.json
+    - key: fr-FR
+      path: locales/fr-FR.json
+  fallback:
+    default: en-US

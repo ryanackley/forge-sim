@@ -1,0 +1,43 @@
+# A Forge app with translations declared the documented way: locale files
+# under locales/, listed in translations.resources; the deploy builds the
+# __LOCALES__ bundle from them, as forge deploy does. No __LOCALES__ folder
+# is authored anywhere in this app.
+modules:
+  jira:issuePanel:
+    - key: i18n-panel
+      icon: https://example.com/icon.svg
+      resource: main
+      render: native
+      resolver:
+        function: resolver
+      title:
+        i18n: panel.title
+
+  function:
+    - key: resolver
+      handler: index.handler
+
+resources:
+  - key: main
+    path: src/frontend.tsx
+
+translations:
+  resources:
+    - key: en-US
+      path: locales/en-US.json
+    - key: fr-FR
+      path: locales/fr-FR.json
+  fallback:
+    default: en-US
+    de-DE:
+      - fr-FR
+
+permissions:
+  scopes:
+    - read:jira-work
+
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/i18n-app-test
+  name: I18n App Test

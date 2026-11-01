@@ -334,11 +334,12 @@ export class ForgeSimulator {
     return this.appDir;
   }
 
-  /** Set the app directory (called by deployer). */
+  /**
+   * Set the app directory (called by deployer). Translations are not read
+   * from it: the i18n bundle is built from the manifest at deploy.
+   */
   setAppDir(dir: string): void {
     this.appDir = dir;
-    // Auto-load translations if the app has a __LOCALES__ directory
-    this.i18n.loadFromAppDir(dir);
   }
 
   loadManifestData(manifest: ParsedManifest): void {
@@ -1712,6 +1713,7 @@ export class ForgeSimulator {
     this.objectStore.stop();
     await this.sql.stop();
     this.variables.reset();
+    this.i18n.dispose();
     unbindSimulator(this);
   }
 }

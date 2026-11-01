@@ -41,7 +41,7 @@ Every page `forge-sim dev` serves — UI Kit, Custom UI, and pages proxied with 
 
 There is no `@forge/bridge` alias. Source-mode UI Kit apps, prebuilt bundles and Custom UI all run the **real** `@forge/bridge`, which looks up `window.__bridge` at call time — the same thing it does inside real Forge. `renderer/src/bridge/forge-bridge-shim.ts` is forge-sim's own chrome hooks (reconcile stream, dev-server RPC for the gear menu) and is not an app-facing module.
 
-Translations follow the real package too: its i18n does a page-relative `fetch('./__LOCALES__/i18n-info.json')` and `fetch('./__LOCALES__/<locale>.json')` rather than a bridge call, so the dev server answers `<page>/__LOCALES__/<file>` from the simulator's i18n store (the same store headless tests fill with `sim.i18n.setTranslations`). A missing locale is a 404, so the package raises its own error exactly as in production.
+Translations follow the real package too: its i18n does a page-relative `fetch('./__LOCALES__/i18n-info.json')` and `fetch('./__LOCALES__/<locale>.json')` rather than a bridge call, so the dev server answers `<page>/__LOCALES__/<file>` from the simulator's i18n store: the `__LOCALES__` bundle the deploy built from the manifest's `translations:`, exactly what `forge deploy` ships (headless tests can layer a locale over it with `sim.i18n.setTranslations`). A missing locale, or an app with no `translations:`, is a 404, so the package raises its own error exactly as in production.
 
 If a Forge app's **own** Vite dev server must serve the page, a plugin injects the same bundle from a running `forge-sim dev`:
 

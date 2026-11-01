@@ -166,7 +166,8 @@ export type {
 
 export { I18nStore } from './i18n-store.js';
 export { ExternalAuthStore, loadProviderSecrets, saveProviderSecrets } from './external-auth-store.js';
-export type { I18nInfoConfig, TranslationResource, GetTranslationsResult } from './i18n-store.js';
+export type { I18nInfoConfig, TranslationResource, GetTranslationsResult, I18nInfo, I18nBundle } from './i18n-store.js';
+export { I18nBundleError, buildI18nBundle } from './i18n-bundle.js';
 export { SimulatedLLM, LlmApiError } from './llm.js';
 export type { LlmPrompt, LlmResponse, LlmStreamResponse, LlmMessage, LlmChoice, LlmTool, LlmToolCall, ModelListResponse, ModelInfo, MockLlmResponse } from './llm.js';
 export { SimulatedRealtime } from './realtime.js';

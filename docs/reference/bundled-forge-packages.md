@@ -91,7 +91,10 @@ corresponding browser globals (measured October 2026, `@forge/bridge` pinned in
   `./__LOCALES__/i18n-info.json` and `./__LOCALES__/<locale>.json` with a
   **page-relative global `fetch()`** (`out/i18n/index.js`). No bridge command.
   Headless, undici rejects the relative URL; the real `I18nProvider` effect
-  rejects and `t()` silently returns keys.
+  rejects and `t()` silently returns keys. The files themselves are build
+  output: `forge deploy` generates `__LOCALES__` from the manifest's
+  `translations:` (`@forge/cli-shared`'s `I18nResourceBundlingService`), and
+  so does the sim (`src/i18n-bundle.ts`).
 - `parseRequest` (`out/fetch/fetch.js`) runs every `requestJira` /
   `requestConfluence` / `requestBitbucket` / `requestRemote` init through
   `new Request('', init)`. In Node that throws `Invalid URL` **before**

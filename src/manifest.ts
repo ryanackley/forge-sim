@@ -23,8 +23,22 @@ export interface ManifestWarning {
   message: string;
 }
 
+/**
+ * The manifest's `translations:` section as written: the locale files the
+ * app ships and the fallback rules. `forge deploy` builds the `__LOCALES__`
+ * bundle from it, and so does the sim (src/i18n-bundle.ts).
+ * https://developer.atlassian.com/platform/forge/manifest-reference/translations/
+ */
+export interface ManifestTranslations {
+  /** Locale code → path of its JSON file, relative to the app root. */
+  resources: Array<{ key: string; path: string }>;
+  fallback: { [locale: string]: string[] | string } & { default: string };
+}
+
 export interface ParsedManifest {
   raw: ForgeManifest;
+  /** `translations:` as written, or null when the app ships no locales. */
+  translations: ManifestTranslations | null;
   functions: Map<string, ManifestFunction>;
   resources: Map<string, ManifestResource>;
   consumers: ManifestConsumer[];
@@ -153,7 +167,14 @@ export interface ManifestWebTrigger {
 export interface ManifestUIModule {
   type: string; // e.g. "jira:issuePanel", "jira:globalPage"
   key: string;
+  /**
+   * The title as the product shows it. For `title: { i18n: <key> }` this is
+   * the key until a deploy resolves it through the i18n bundle's default
+   * locale (src/deployer.ts), the value Forge displays.
+   */
   title?: string;
+  /** The `i18n:` key behind `title`, when the manifest wrote one. */
+  titleI18nKey?: string;
   resolverFunctionKey?: string;
   endpointKey?: string;
   resourceKey?: string;
@@ -876,10 +897,12 @@ export function parseManifestContent(content: string): ParsedManifest {
         );
       }
 
+      const titleI18nKey = typeof mod.title?.i18n === 'string' ? mod.title.i18n : undefined;
       const uiModule: ManifestUIModule = {
         type: moduleType,
         key: mod.key,
-        title: mod.title,
+        title: typeof mod.title === 'string' ? mod.title : titleI18nKey,
+        ...(titleI18nKey ? { titleI18nKey } : {}),
         resolverFunctionKey: mod.resolver?.function,
         endpointKey: mod.resolver?.endpoint,
         resourceKey: mod.resource,
@@ -1261,6 +1284,39 @@ export function parseManifestContent(content: string): ParsedManifest {
   for (const pu of preUninstalls) stampFunctionType(pu.functionKey, 'preUninstall');
   for (const m of uiModules) stampFunctionType(m.resolverFunctionKey, 'resolver');
 
+  // `translations:` — kept as written; the upstream validator (manifest-
+  // validation.ts) checks locale codes, duplicate keys, fallback targets,
+  // that every file parses and that the default locale translates every
+  // `i18n:` key a module uses. The two checks here are the ones whose fix is
+  // a snippet: no resources, and no default locale to fall back to.
+  let translations: ManifestTranslations | null = null;
+  const rawTranslations = (raw as { translations?: unknown }).translations;
+  if (rawTranslations && typeof rawTranslations === 'object') {
+    const t = rawTranslations as { resources?: unknown; fallback?: unknown };
+    const resources = (Array.isArray(t.resources) ? t.resources : [])
+      .filter((r): r is { key: string; path: string } =>
+        !!r && typeof r === 'object' && typeof (r as any).key === 'string' && typeof (r as any).path === 'string')
+      .map((r) => ({ key: r.key, path: r.path }));
+    const fallback = (t.fallback && typeof t.fallback === 'object' ? t.fallback : {}) as ManifestTranslations['fallback'];
+    if (resources.length === 0) {
+      warnings.push({
+        level: 'error',
+        message:
+          'translations.resources must list at least one locale file. Add:\n' +
+          'translations:\n  resources:\n    - key: en-US\n      path: locales/en-US.json\n  fallback:\n    default: en-US',
+      });
+    }
+    if (typeof fallback.default !== 'string') {
+      warnings.push({
+        level: 'error',
+        message:
+          'translations.fallback.default is required: the locale used when a translation is missing. Add:\n' +
+          `translations:\n  fallback:\n    default: ${resources[0]?.key ?? 'en-US'}`,
+      });
+    }
+    translations = { resources, fallback };
+  }
+
   const scopeMap = !Array.isArray(raw.permissions?.scopes) && raw.permissions?.scopes && typeof raw.permissions.scopes === 'object'
     ? (raw.permissions.scopes as Record<string, { allowImpersonation?: boolean } | null | undefined>)
     : undefined;
@@ -1296,5 +1352,6 @@ export function parseManifestContent(content: string): ParsedManifest {
     // Tolerates partial manifests: getHandlersDirectory only reads
     // app?.package and falls back to 'src'.
     handlersDirectory: getHandlersDirectory(raw),
+    translations,
   };
 }

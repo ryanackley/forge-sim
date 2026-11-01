@@ -4,7 +4,7 @@ import { invoke } from '@forge/bridge';
 
 // Source-mode app running the REAL @forge/bridge: its i18n fetches
 // ./__LOCALES__/*.json relative to this page, which the dev server answers
-// from src/__LOCALES__ via the simulator's i18n store.
+// from the bundle the deploy built from the manifest's translations:.
 const Greeting = () => {
   const { t, ready } = useTranslation();
   return <Text>i18n:{ready ? t('greeting') : 'loading'}</Text>;

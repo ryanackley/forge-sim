@@ -31,8 +31,10 @@
  *  - `@forge/api/out/api/i18n.js` gets one appended line registering its
  *    module-level `resetTranslationsCache` in a global set, so the sim's
  *    i18n store can still invalidate the TranslationsGetter cache of a copy
- *    that lives inside an app bundle (src/i18n-store.ts). The package does
- *    not export that function anywhere public.
+ *    that lives inside an app bundle (src/i18n-store.ts) — a copy that is
+ *    in no module cache. The package does not export that function
+ *    anywhere public. (The pinned frontend `@forge/bridge` needs no such
+ *    line: it is a real module in Node's cache, reached from there.)
  *
  * Caching: a build is keyed by its entry set and platform, and considered
  * fresh while every input file esbuild recorded (the metafile) still has the

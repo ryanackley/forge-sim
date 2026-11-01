@@ -1130,6 +1130,37 @@ A bonus diagnostic: if you `render()` a macro module before calling `setMacroCon
 
 ---
 
+## `sim.i18n` — Translations
+
+Translations ship the way `forge deploy` ships them. Every deploy builds the `__LOCALES__` bundle from the manifest's `translations:` section (one `<locale>.json` per listed resource, plus `i18n-info.json` with the translated module titles and the locale config) and serves it to both real packages: `@forge/api` reads it off disk under the runtime's `container.appCodeDir`, `@forge/bridge` fetches it relative to the page. An app without `translations:` ships no bundle, so `i18n.getTranslations()` rejects with the package's own `Failed to get i18n info config.` and a frontend `useTranslation()` falls back to keys, as in Forge. A hand-written `__LOCALES__` directory is never read; a deploy warns about one and names the manifest section that ships locales.
+
+```yaml
+translations:
+  resources:
+    - key: en-US
+      path: locales/en-US.json
+    - key: fr-FR
+      path: locales/fr-FR.json
+  fallback:
+    default: en-US
+```
+
+A deploy fails, as `forge deploy` does, when a listed file is missing or unparseable, or when the default locale lacks a value for an `i18n:` key a module uses. A module `title: { i18n: <key> }` is reported as the default locale's value after the deploy (`result.manifest.uiModules[].title`, with the key on `titleI18nKey`).
+
+```typescript
+// Try a locale without editing files: an override replaces that one locale
+// for both the backend and the frontend; the bundle's other locales stay.
+sim.i18n.setTranslations('en-US', { greeting: 'Hello (test)' });
+sim.i18n.setConfig({ locales: ['en-US'], fallback: { default: 'en-US' } }); // replace the served config
+
+sim.i18n.info;                              // the whole i18n-info.json, or null without a bundle
+await sim.i18n.getTranslationResource('fr-FR');
+await sim.i18n.getTranslations('de-DE');    // follows the fallback rules
+sim.i18n.hasTranslations;                   // a bundle or an override is loaded
+```
+
+Both packages memoize translations in module-level singletons; the sim resets those caches on every deploy, every `setTranslations()` and at the start of every headless render, so a redeploy or a changed locale is never served stale.
+
 ## Types
 
 Key types exported from `'forge-sim'`:

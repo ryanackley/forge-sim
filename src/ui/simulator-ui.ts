@@ -969,6 +969,13 @@ export class SimulatorUI {
       // lists shared bundles before the entry bundle — a browser executes
       // every module script in document order, so headless imports every one
       // in order too (adversarial B2).
+      // A browser page starts with empty translation caches. The real
+      // @forge/bridge the bundle pins is one module instance for the whole
+      // process (src/bundler.ts, PINNED_FRONTEND), so its memoized
+      // i18n-info/locales would otherwise outlive this render — a redeploy,
+      // a new simulator or sim.i18n.setTranslations() would never be seen.
+      this.sim.i18n.resetRuntimeCaches();
+
       if (prebuilt) {
         const scriptPaths = this.prebuiltScriptPaths.get(moduleKey) ?? [resourcePath];
         const srcDir = this.prebuiltResourceDirs.get(moduleKey) ?? dirnamePath(resourcePath);

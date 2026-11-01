@@ -661,9 +661,11 @@ boot().catch((err) => {
  * and `fetch('./__LOCALES__/<locale>.json')` — static files Forge's build puts
  * beside the entry HTML (node_modules/@forge/bridge/out/i18n/index.js). So any
  * dev page (UI Kit at /module/<key>/, Custom UI, a proxied page at /) asks for
- * `<page>/__LOCALES__/<file>`. Serve those from sim.i18n — the same store the
+ * `<page>/__LOCALES__/<file>`. Serve those from sim.i18n — the bundle the
+ * deploy built from the manifest's translations:, the same store the
  * headless host answers from — with the real file shapes: the info file is
- * `{ config }`, and a missing locale is a 404 so the package raises ITS error.
+ * `{ translations, config }` as the CLI writes it, and a missing locale (or
+ * an app with no translations) is a 404 so the package raises ITS error.
  */
 const LOCALES_REQUEST_RE = /\/__LOCALES__\/([^/?#]+)$/;
 export function serveLocalesRequest(sim: ForgeSimulator, pathname: string, res: any): boolean {
@@ -678,7 +680,10 @@ export function serveLocalesRequest(sim: ForgeSimulator, pathname: string, res: 
   };
   (async () => {
     try {
-      if (file === 'i18n-info.json') return send(200, { config: await sim.i18n.getI18nInfoConfig() });
+      if (file === 'i18n-info.json') {
+        const info = sim.i18n.info;
+        return info ? send(200, info) : send(404, { error: 'Not found: __LOCALES__/i18n-info.json (the manifest has no translations: section)' });
+      }
       if (file.endsWith('.json')) return send(200, await sim.i18n.getTranslationResource(file.slice(0, -'.json'.length)));
       return send(404, { error: `Not found: __LOCALES__/${file}` });
     } catch (err: any) {
@@ -1558,16 +1563,9 @@ export async function devCommand(options: DevCommandOptions) {
   // header, taken from each deploy pass's result.
   let registeredFunctionCount = 0;
 
-  // 4a.4. Load the app's translations BEFORE deploy, so deploy-time work
-  // (scheduled triggers) can translate. deploy()'s setAppDir
-  // also loads them — idempotent — but that runs mid-deploy and this call
-  // owns the startup banner. Without either, sim.i18n had no locales dir,
-  // the __LOCALES__ route answered "No locale files loaded", and every
-  // useTranslation() in dev silently fell back to returning keys.
-  // Same lookup as deploy: <app>/src/__LOCALES__, then <app>/__LOCALES__.
-  if (sim.i18n.loadFromAppDir(appDir)) {
-    console.log('  🌐 Loaded __LOCALES__ translations');
-  }
+  // (Translations need no step here: every deploy builds the __LOCALES__
+  // bundle from the manifest's translations: section before any app code
+  // runs, and the __LOCALES__ route below serves that bundle.)
 
   // 4a.5. Apply .forge-sim/mocks.json BEFORE deploy (eval-6 F8): deploy-time
   // scheduled triggers fire during boot, so this is the only window where a

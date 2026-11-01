@@ -1,1 +1,0 @@
-{ "config": { "locales": ["en-US", "fr-FR"], "fallback": { "default": "en-US" } } }
