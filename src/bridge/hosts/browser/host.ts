@@ -27,6 +27,7 @@ import { createBrowserHistory, createMemoryHistory } from './history.js';
 import { createProductBridgeSurfaces } from '../product-surfaces.js';
 import { resolveNavigationPath, resolveNavigationUrl } from '../navigation-urls.js';
 import { createModalSurface } from './modal.js';
+import { readHostColorMode, watchHostColorMode } from './theme.js';
 
 export interface BrowserHostOptions {
   transport: Transport;
@@ -72,15 +73,53 @@ export function createBrowserHost(options: BrowserHostOptions): BridgeHost {
   // Cross-module events. The parent page brokers between sibling iframes, so
   // emit goes out by postMessage and arrives the same way.
   const eventListeners = new Map<string, Set<(payload?: unknown) => unknown>>();
+  const dispatchLocal = (event: string, payload: unknown, isPublic: boolean) => {
+    const subs = eventListeners.get(eventKey(event, isPublic));
+    if (!subs) return;
+    for (const cb of subs) {
+      try { cb(payload); } catch (err) { console.error('[forge-sim bridge] event handler error:', err); }
+    }
+  };
   window.addEventListener('message', (e: MessageEvent) => {
     const data: any = e.data;
     if (!data || data.type !== 'forgeEvent') return;
     if (e.source === window) return; // our own emit, already dispatched locally
-    const subs = eventListeners.get(eventKey(data.eventName, !!data.isPublic));
-    if (!subs) return;
-    for (const cb of subs) {
-      try { cb(data.payload); } catch (err) { console.error('[forge-sim bridge] event handler error:', err); }
+    dispatchLocal(data.eventName, data.payload, !!data.isPublic);
+  });
+
+  // Host theme. context.theme is built by the dev server from the color
+  // mode this frame reports with every getContext (theme.ts says where it
+  // comes from). When that mode changes the context is fetched again and,
+  // if its theme differs, the frame's own events.on('FORGE_CORE_THEME_CHANGED')
+  // listeners get `{ theme }` — the event useTheme() subscribes to
+  // (node_modules/@forge/react/out/hooks/useTheme.js) and the host's half
+  // of view.theme.enable(): the attribute Atlaskit tokens key off follows
+  // the host once an app has opted in.
+  let servedTheme: unknown;
+  let themingEnabled = false;
+  const applyHostColorMode = () => {
+    if (themingEnabled) document.documentElement.setAttribute('data-color-mode', readHostColorMode());
+  };
+  const fetchContext = async (): Promise<unknown> => {
+    const ctx = await transport.rpc('getContext', {
+      moduleKey: getModuleKey(),
+      contextOptions: getContextOptions(),
+      hostTheme: { colorMode: readHostColorMode() },
+    });
+    servedTheme = (ctx as { theme?: unknown } | null | undefined)?.theme;
+    return ctx;
+  };
+  watchHostColorMode(async () => {
+    applyHostColorMode();
+    const before = JSON.stringify(servedTheme ?? null);
+    try {
+      await fetchContext();
+    } catch (err) {
+      console.warn('[forge-sim bridge] theme changed but getContext failed:', err);
+      return;
     }
+    if (JSON.stringify(servedTheme ?? null) === before) return;
+    dispatchLocal('FORGE_CORE_THEME_CHANGED', { theme: servedTheme }, false);
   });
 
   async function fetchVia(method: string, params: Record<string, unknown>): Promise<BridgeFetchResponse> {
@@ -114,9 +153,7 @@ export function createBrowserHost(options: BrowserHostOptions): BridgeHost {
     }),
 
     // ── View ───────────────────────────────────────────────────────────
-    getContext: () => transport.rpc('getContext', {
-      moduleKey: getModuleKey(), contextOptions: getContextOptions(),
-    }),
+    getContext: fetchContext,
     async submit(payload) {
       // Inside a modal the opener, not the dev server, owns the result.
       if (options.isInModal?.()) {
@@ -141,7 +178,8 @@ export function createBrowserHost(options: BrowserHostOptions): BridgeHost {
       return options.historyMode === 'memory' ? createMemoryHistory() : createBrowserHistory();
     },
     async enableTheming() {
-      document.documentElement.setAttribute('data-color-mode', 'dark');
+      themingEnabled = true;
+      applyHostColorMode();
     },
     async changeWindowTitle(title) { if (title) document.title = title; },
     async emitReadyEvent() { window.dispatchEvent(new CustomEvent('forge-sim:ready')); },
@@ -164,12 +202,7 @@ export function createBrowserHost(options: BrowserHostOptions): BridgeHost {
 
     // ── Cross-module events ────────────────────────────────────────────
     async emitEvent(event, payload, isPublic) {
-      const subs = eventListeners.get(eventKey(event, isPublic));
-      if (subs) {
-        for (const cb of subs) {
-          try { cb(payload); } catch (err) { console.error('[forge-sim bridge] event handler error:', err); }
-        }
-      }
+      dispatchLocal(event, payload, isPublic);
       window.parent.postMessage({ type: 'forgeEvent', eventName: event, payload, isPublic }, '*');
     },
     async onEvent(event, callback, isPublic): Promise<BridgeSubscription> {

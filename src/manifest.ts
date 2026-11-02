@@ -8,7 +8,7 @@
 import { parse as parseYaml } from 'yaml';
 import { readFile } from 'fs/promises';
 import { getHandlersDirectory } from '@forge/manifest';
-import type { Resources } from '@forge/manifest';
+import type { External, Resources } from '@forge/manifest';
 import type {
   ForgeManifest,
   ManifestRemote,
@@ -56,6 +56,14 @@ export interface ParsedManifest {
    * https://developer.atlassian.com/platform/forge/manifest-reference/permissions/
    */
   impersonationScopes: string[];
+  /**
+   * `permissions.external` as written (egress allow-lists for fetch, and
+   * the resource types a frontend may load), or `{}` when absent. Both real
+   * packages hand it to apps unchanged: `@forge/api` as
+   * `getAppContext().permissions.external`, `@forge/bridge` as
+   * `view.getContext().permissions.external` — see runtimePermissions().
+   */
+  externalPermissions: External;
   remotes: Map<string, ManifestRemote>;
   endpoints: Map<string, ManifestEndpoint>;
   authProviders: Map<string, ManifestAuthProvider>;
@@ -78,6 +86,29 @@ export interface ParsedManifest {
    * the rule can't drift from what `forge lint`/`forge deploy` use.
    */
   handlersDirectory: string;
+}
+
+/**
+ * The app's granted permissions as the two real packages report them at
+ * runtime: `RuntimePermissions` in `node_modules/@forge/bridge/out/types.d.ts`
+ * ("the scopes and external permissions that the app has been granted, as
+ * configured in the manifest.yml file"), and the `permissions` field of the
+ * `appContext` the backend runtime global carries for `@forge/api`'s
+ * `getAppContext()` / `permissions.hasScope()`. The sim has no installation
+ * record separate from the manifest, so a deploy grants exactly what the
+ * manifest declares; a render or invoke `context` override models an
+ * installation that lags it.
+ */
+export interface RuntimePermissions {
+  scopes: string[];
+  external: External;
+}
+
+export function runtimePermissions(manifest: ParsedManifest | null | undefined): RuntimePermissions {
+  return {
+    scopes: [...(manifest?.permissions ?? [])],
+    external: { ...(manifest?.externalPermissions ?? {}) },
+  };
 }
 
 export interface ManifestAction {
@@ -1342,6 +1373,10 @@ export function parseManifestContent(content: string): ParsedManifest {
     impersonationScopes: scopeMap
       ? Object.entries(scopeMap).filter(([, v]) => v?.allowImpersonation === true).map(([k]) => k)
       : [],
+    externalPermissions:
+      raw.permissions?.external && typeof raw.permissions.external === 'object' && !Array.isArray(raw.permissions.external)
+        ? raw.permissions.external
+        : {},
     remotes,
     endpoints,
     authProviders,

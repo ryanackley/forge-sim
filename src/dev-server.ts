@@ -19,6 +19,7 @@ import { watch } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import type { ForgeDoc } from './ui/bridge.js';
 import { normalizeBridgeHeaders } from './ui/bridge.js';
+import { themeState, type ForgeColorMode } from './context.js';
 import {
   getSeededUsers,
   getSeededUserByAccountId,
@@ -27,6 +28,12 @@ import {
 import type { ActingUser } from './seeded-users.js';
 
 // ── Types ───────────────────────────────────────────────────────────────
+
+/** The color mode a frame reports with getContext, if it reported a valid one. */
+function hostThemeColorMode(hostTheme: unknown): ForgeColorMode | null {
+  const mode = (hostTheme as { colorMode?: unknown } | null | undefined)?.colorMode;
+  return mode === 'light' || mode === 'dark' ? mode : null;
+}
 
 export interface DevServerOptions {
   /** WebSocket port (default: 5174) */
@@ -334,8 +341,17 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
   async function resolveModuleContext(
     reqModuleKey: string | undefined,
     contextOptions: Record<string, any> | undefined,
+    hostTheme?: unknown,
   ): Promise<any> {
     const ctx = await buildBaseModuleContext(reqModuleKey, contextOptions);
+    // The page is the host: its color mode (`?theme=`, the gear, the OS
+    // preference — src/bridge/hosts/browser/theme.ts) is what real Forge
+    // would report as context.theme, so it replaces the headless default
+    // whenever the frame says what it is showing.
+    const hostColorMode = hostThemeColorMode(hostTheme);
+    if (ctx && typeof ctx === 'object' && hostColorMode) {
+      ctx.theme = themeState(hostColorMode);
+    }
     // Acting-user override. `productApi.currentUser` is the single source of
     // truth for "who am I" (see seeded-users.ts). Its accountId drives the
     // resolver context unless the caller supplied an explicit accountId via
@@ -404,11 +420,12 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       return ctx;
     }
 
-    // Fall back to the default context passed at startup
-    if (context) return context;
+    // Fall back to the default context passed at startup — a copy, since the
+    // caller stamps per-frame fields (theme, acting user) onto what it gets.
+    if (context) return { ...context, extension: { ...context.extension } };
     const { buildDefaultContext } = await import('./context.js');
     const account = simulator?.productApi.connectedAccount;
-    return buildDefaultContext(reqModuleKey ?? 'sim-module', undefined, account);
+    return buildDefaultContext(reqModuleKey ?? 'sim-module', undefined, account, undefined, simulator?.getManifest());
   }
 
   async function handleRpc(method: string, params: any): Promise<any> {
@@ -478,8 +495,8 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       }
 
       case 'getContext': {
-        const { moduleKey: reqModuleKey, contextOptions } = params ?? {};
-        return resolveModuleContext(reqModuleKey, contextOptions);
+        const { moduleKey: reqModuleKey, contextOptions, hostTheme } = params ?? {};
+        return resolveModuleContext(reqModuleKey, contextOptions, hostTheme);
       }
 
       case 'viewSubmit': {

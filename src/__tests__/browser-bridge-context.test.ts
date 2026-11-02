@@ -63,7 +63,7 @@ describe('context options from the page URL', () => {
     });
     expect(rpcs[1]).toEqual({
       method: 'getContext',
-      params: { moduleKey: 'panel', contextOptions: { issueKey: 'TEST-9' } },
+      params: { moduleKey: 'panel', contextOptions: { issueKey: 'TEST-9' }, hostTheme: { colorMode: 'light' } },
     });
   });
 });

@@ -39,9 +39,9 @@ Every rendered UIKit module gets a small **`⚙️ forge-sim`** button pinned to
 
 Switch between **Light**, **Dark**, and **Auto**. Auto follows your OS `prefers-color-scheme` setting (the button shows which mode it currently resolves to). This drives Atlaskit's real theming machinery (the correct theme stylesheet is loaded and every design token flips), so your module renders exactly as it would in Jira or Confluence with the user's theme set to dark. Great for catching hardcoded colors that ignore design tokens.
 
-The choice persists across restarts (stored in browser `localStorage`) and applies to all modules.
+The choice persists across restarts (stored in browser `localStorage`) and applies to all modules. It is also what the app sees as the host's theme: `useTheme()` and `view.getContext().theme` report it, and switching it fires the real `FORGE_CORE_THEME_CHANGED` event in every open module, the way a user changing their Atlassian theme does.
 
-> Custom UI modules theme differently: real Forge passes `?theme=dark|light` on the iframe URL, and forge-sim matches that contract; see [Theme in the CLI reference](../reference/cli.md#theme-dark--light).
+> Custom UI modules theme differently: real Forge passes `?theme=dark|light` on the iframe URL, and forge-sim matches that contract (without the query string a Custom UI page follows the gear's mode, then the OS preference); see [Theme in the CLI reference](../reference/cli.md#theme-dark--light).
 
 ### Preview width
 

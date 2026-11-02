@@ -1620,7 +1620,7 @@ export async function devCommand(options: DevCommandOptions) {
   const cfExtra = primaryModule.module.fieldType ? { fieldType: primaryModule.module.fieldType } : undefined;
   const moduleContext = renderContext
     ? await buildForgeContext(sim, primaryModule.module.key, primaryModule.module.type, renderContext)
-    : buildDefaultContext(primaryModule.module.key, primaryModule.module.type, sim.productApi.connectedAccount, cfExtra);
+    : buildDefaultContext(primaryModule.module.key, primaryModule.module.type, sim.productApi.connectedAccount, cfExtra, sim.getManifest());
 
   // Backend hot-redeploy on save (forge tunnel parity). The watcher fires
   // for any app-source change; we re-parse the manifest and reload every

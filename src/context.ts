@@ -2,9 +2,14 @@
  * Forge Context — builds the full context object returned by
  * view.getContext() and useProductContext().
  *
- * Context shape matches Forge's FullContext type:
- *   accountId, cloudId, siteUrl, moduleKey, extension, environmentId,
- *   environmentType, localId, locale, timezone, license, theme, etc.
+ * Context shape matches Forge's FullContext type
+ * (node_modules/@forge/bridge/out/types.d.ts): accountId, cloudId, siteUrl,
+ * moduleKey, extension, environmentId, environmentType, localId, locale,
+ * timezone, theme, permissions, license, etc. `theme` and `permissions` are
+ * always set — the real `useTheme()` stays null and `usePermissions()` /
+ * `checkPermissions()` answer "This feature is not available yet" without
+ * them — while `license`, `surfaceColor` and `userAccess` stay absent, as
+ * they are for an unlicensed app in a development environment.
  *
  * The extension object contains module-type-specific data:
  *   - jira:issuePanel → { type, issue: { key, id, type, typeId }, project: { key, id } }
@@ -14,8 +19,35 @@
  */
 
 import type { ForgeSimulator } from './simulator.js';
+import { runtimePermissions, type ParsedManifest, type RuntimePermissions } from './manifest.js';
 
 // ── Types ───────────────────────────────────────────────────────────────
+
+export type ForgeColorMode = 'light' | 'dark';
+
+/**
+ * `context.theme`: the host's Atlaskit theme state, `Partial<ThemeState>`
+ * upstream (node_modules/@forge/bridge/out/types.d.ts FullContext.theme).
+ * The documented keys are `colorMode` ("Can be light or dark"), `light`,
+ * `dark` and `spacing`:
+ * https://developer.atlassian.com/platform/forge/custom-ui-bridge/view/#getcontext
+ */
+export interface ForgeThemeState {
+  colorMode: ForgeColorMode;
+  light?: string;
+  dark?: string;
+  spacing?: string;
+  [key: string]: string | undefined;
+}
+
+/**
+ * The theme state a host reports for a color mode. Theme ids are Atlaskit's
+ * defaults (`themeStateDefaults` in @atlaskit/tokens: light → 'light',
+ * dark → 'dark', spacing → 'spacing').
+ */
+export function themeState(colorMode: ForgeColorMode = 'light'): ForgeThemeState {
+  return { colorMode, light: 'light', dark: 'dark', spacing: 'spacing' };
+}
 
 export interface ForgeContext {
   accountId: string;
@@ -34,10 +66,16 @@ export interface ForgeContext {
     billingPeriod?: string;
     isEvaluation?: boolean;
   };
-  theme?: { colorMode?: 'light' | 'dark' };
+  theme?: ForgeThemeState | null;
   surfaceColor?: string;
   userAccess?: { enabled: boolean; hasAccess: boolean };
-  permissions?: { scopes?: string[] };
+  /**
+   * What the app was granted, as `RuntimePermissions` upstream: the
+   * manifest's scopes and `permissions.external` (see runtimePermissions()
+   * in src/manifest.ts). Both fields are optional here only so an override
+   * can model an installation that lags the manifest with a partial object.
+   */
+  permissions?: Partial<RuntimePermissions>;
 }
 
 /**
@@ -272,6 +310,10 @@ export async function buildForgeContext(
     locale: 'en-US',
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     extension: { type: moduleType },
+    // Headless there is no host page to read a color mode from; the dev
+    // server replaces this with the page's theme (src/dev-server.ts).
+    theme: themeState('light'),
+    permissions: runtimePermissions(sim.getManifest()),
   };
 
   // Layer sticky resolver context's canonical fields onto the base. The
@@ -574,6 +616,8 @@ export function buildDefaultContext(
   moduleType?: string,
   account?: { accountId: string; cloudId: string; site: string } | null,
   extraExtension?: Record<string, any>,
+  /** The deployed manifest, for `permissions`; none → nothing granted. */
+  manifest?: ParsedManifest | null,
 ): ForgeContext {
   const extension: Record<string, any> = moduleType ? { type: moduleType } : {};
 
@@ -605,5 +649,7 @@ export function buildDefaultContext(
     locale: 'en-US',
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     extension,
+    theme: themeState('light'),
+    permissions: runtimePermissions(manifest),
   };
 }

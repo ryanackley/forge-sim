@@ -197,9 +197,9 @@ describe('view', () => {
     window.removeEventListener('forge-sim:ready', handler);
   });
 
-  it('enableTheming sets data-color-mode', async () => {
+  it('enableTheming applies the HOST color mode to <html data-color-mode> (light here: no ?theme=, no gear, no OS preference)', async () => {
     await callBridge('enableTheming');
-    expect(document.documentElement.getAttribute('data-color-mode')).toBe('dark');
+    expect(document.documentElement.getAttribute('data-color-mode')).toBe('light');
   });
 
   it('getFrameId is stable and names the module', async () => {

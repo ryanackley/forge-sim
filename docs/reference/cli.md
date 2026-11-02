@@ -100,7 +100,9 @@ http://localhost:5173/?theme=dark
 http://localhost:5173/?theme=light
 ```
 
-Your app's theme init should read `?theme=` from `window.location.search`; the same code works in both forge-sim and production. Omit the param to fall back to OS preference (`prefers-color-scheme`). Bookmark both if you toggle often.
+Your app's theme init should read `?theme=` from `window.location.search`; the same code works in both forge-sim and production. Omit the param to fall back to the gear's color mode (shared by every page the dev server serves), then the OS preference (`prefers-color-scheme`). Bookmark both if you toggle often.
+
+`view.getContext().theme.colorMode` reports the same value, `view.theme.enable()` applies it to `<html data-color-mode>` and keeps it current, and a change (the gear, or the OS preference with no `?theme=`) arrives as the real `FORGE_CORE_THEME_CHANGED` event, so `useTheme()` in a UI Kit module and an `events.on` listener in Custom UI see it without a reload.
 
 > Atlaskit gotcha: components require `setGlobalTheme({ colorMode, light, dark, spacing, typography, shape })` at app boot, otherwise they render with unresolved tokens and can appear invisible.
 

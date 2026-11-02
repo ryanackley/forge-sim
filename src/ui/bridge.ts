@@ -399,7 +399,7 @@ async function handleGetContext(): Promise<ForgeContext> {
   if (currentForgeContext) return currentForgeContext;
   // Fallback — no context has been set
   const { buildDefaultContext } = await import('../context.js');
-  return buildDefaultContext('sim-module');
+  return buildDefaultContext('sim-module', undefined, undefined, undefined, simulator?.getManifest());
 }
 
 // The dispatcher this module instance built, published under a global key so

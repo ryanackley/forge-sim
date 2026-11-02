@@ -1,0 +1,39 @@
+# A Forge app that declares scopes and egress permissions. Both real
+# packages answer permission questions from what the manifest grants:
+# @forge/react's usePermissions / @forge/bridge's checkPermissions read
+# view.getContext().permissions, @forge/api's permissions.* reads the
+# backend runtime's appContext.permissions.
+modules:
+  jira:issuePanel:
+    - key: perm-panel
+      icon: https://example.com/icon.svg
+      resource: main
+      render: native
+      resolver:
+        function: resolver
+      title: Permissions Panel
+
+  function:
+    - key: resolver
+      handler: index.handler
+
+resources:
+  - key: main
+    path: src/frontend.tsx
+
+permissions:
+  scopes:
+    - read:jira-work
+    - storage:app
+  external:
+    fetch:
+      backend:
+        - address: https://api.example.com
+    images:
+      - address: https://images.example.com
+
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/permissions-app-test
+  name: Permissions App Test

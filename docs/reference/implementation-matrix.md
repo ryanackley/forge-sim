@@ -100,10 +100,10 @@ The main backend API package. Imported by resolver/trigger/consumer functions.
 | `__getRuntime()` | 🔇 | — | Internal, undocumented; necessary for `@forge/api` import chain not to explode. Returns `{ isEcosystemApp: false }` |
 | `bindInvocationContext(fn)` | 🔇 | — | Internal, undocumented; necessary for `@forge/api` import chain not to explode. Returns the function unchanged |
 | `privacy.reportPersonalData(accounts)` | ✅ | `shims.test.ts` | POST `/app/report-accounts` via product API; batches in groups of 90 |
-| `permissions.hasPermission(requirements)` | 🔇 | `shims.test.ts` | Always returns `{ granted: true }` in simulation |
-| `permissions.hasScope(scope)` | 🔇 | `shims.test.ts` | Always returns `true` |
-| `permissions.canFetchFrom(type, url)` | 🔇 | `shims.test.ts` | Always returns `true` |
-| `permissions.canLoadResource(type, url)` | 🔇 | `shims.test.ts` | Always returns `true` |
+| `permissions.hasPermission(requirements)` | ✅ | `shims.test.ts`, `context-permissions-theme.test.ts` | Real package; answers from the manifest's scopes and `permissions.external`, carried on the runtime seam's `appContext.permissions` (`runtimePermissions()` in `src/manifest.ts`, the same object the frontend context gets) |
+| `permissions.hasScope(scope)` | ✅ | `shims.test.ts`, `context-permissions-theme.test.ts` | Real package; an undeclared scope is refused |
+| `permissions.canFetchFrom(type, url)` | ✅ | `shims.test.ts`, `context-permissions-theme.test.ts` | Real package; `@forge/egress` matching against the manifest's `external.fetch` lists |
+| `permissions.canLoadResource(type, url)` | ✅ | `shims.test.ts` | Real package; `@forge/egress` matching against the manifest's `external.<type>` lists |
 | `i18n.getTranslations(locale, options)` | ✅ | `shims.test.ts`, `i18n-manifest.test.ts` | Real package reads `<appCodeDir>/__LOCALES__` off disk; the deploy builds that bundle from manifest `translations:` and `sim.i18n` materializes it |
 | `i18n.createTranslationFunction(locale)` | ✅ | `shims.test.ts` | Backed by I18nStore; dot-path keys, fallback chains |
 | `i18n.resetTranslationsCache()` | ✅ | `shims.test.ts` | Clears translation cache and I18nStore |
@@ -296,8 +296,8 @@ UIKit components and hooks. The reconciler produces ForgeDoc.
 |------|--------|-------|-------|
 | `useProductContext()` | ✅ | — | Re-exported from real package |
 | `useConfig()` | ✅ | `macro-config.test.ts`, `macro-inline-config.test.ts`, `macro-config-bridge.test.ts` | Re-exported from real package; reads `extension.config` from context. Dev server injects stored config from macro `--config` viewSubmit payloads (custom config) or `submitTree='macroConfig'`-tagged submits on flat inline-config macros. |
-| `useTheme()` | ✅ | — | Re-exported from real package |
-| `usePermissions()` | ✅ | — | Re-exported from real package |
+| `useTheme()` | ✅ | `context-permissions-theme.test.ts`, `browser-bridge-theme.test.ts`, e2e `bridge-features.spec.ts` | Real package; reads `context.theme` (light headless; under `forge-sim dev` the page's color mode: `?theme=`, then the gear, then the OS preference) and updates on `FORGE_CORE_THEME_CHANGED`, which the browser host emits when that mode changes |
+| `usePermissions()` | ✅ | `context-permissions-theme.test.ts`, e2e `bridge-features.spec.ts` | Real package; reads `context.permissions`, which every context carries as the manifest's scopes + `permissions.external` (`module-contexts.md`). Undeclared scopes and egress hosts come back as `missingPermissions` |
 | `useIssueProperty(key, init)` | ✅ | — | Re-exported from real package; `requestJira` → bridge host → PropertyStore |
 | `useContentProperty(key, init)` | ✅ | — | Re-exported from real package; `requestConfluence` → bridge host → PropertyStore |
 | `useSpaceProperty(key, init)` | ✅ | — | Re-exported from real package; `requestConfluence` → bridge host → PropertyStore |
@@ -437,14 +437,14 @@ Frontend API for Custom UI and UI Kit apps (runs in the iframe). **The real pack
 
 | API | Status | Tests | Notes |
 |-----|--------|-------|-------|
-| `view.getContext()` | ✅ | `custom-ui-e2e.test.ts` | Full ForgeContext: accountId, cloudId, locale, timezone, theme, license, extension data. Hydrates via product API for Jira Issue + Confluence Content modules |
+| `view.getContext()` | ✅ | `custom-ui-e2e.test.ts`, `dev-server-theme-permissions.test.ts` | Full ForgeContext: accountId, cloudId, locale, timezone, `theme` (the host's), `permissions` (the manifest's grants), extension data; `license` only when overridden. Hydrates via product API for Jira Issue + Confluence Content modules |
 | `view.submit(payload)` | ✅ | `modal-bridge.test.ts` | In modal: postMessage to parent → closes overlay → fires onClose. Outside modal: RPC to backend |
 | `view.close(payload)` | ✅ | `modal-bridge.test.ts` | Same as submit — postMessage in modal, RPC otherwise |
 | `view.onClose(callback)` | ✅ | `modal-bridge.test.ts` | Stores callback, fires when modal closes |
 | `view.open()` | 🔇 | — | No-op |
 | `view.refresh(payload)` | ✅ | — | Triggers page reload to re-render module |
 | `view.createHistory()` | ✅ | `create-history.test.ts` | Full history v5 interface wrapping browser `pushState`/`replaceState`/`popstate`. Works for both UIKit and Custom UI (both run in browser). Back/forward buttons work. Memory history fallback for headless/MCP mode. Compatible with react-router. Available in full-page modules (globalPage, projectPage, adminPage, spacePage, etc.) |
-| `view.theme.enable()` | ✅ | `bridge-features.test.ts` | Sets `data-color-mode=dark` on document root |
+| `view.theme.enable()` | ✅ | `bridge-features.test.ts`, `browser-bridge-theme.test.ts` | Sets `data-color-mode` on the document root to the host color mode and keeps it current as that mode changes (headless: no-op) |
 | `view.changeWindowTitle(title)` | ✅ | `bridge-features.test.ts` | Sets `document.title` |
 | `view.emitReadyEvent()` | ✅ | `bridge-features.test.ts` | Dispatches `forge-sim:ready` custom event |
 | `view.createAdfRendererIframeProps()` | ❌ | — | ADF rendering setup |
@@ -505,8 +505,8 @@ Frontend API for Custom UI and UI Kit apps (runs in the iframe). **The real pack
 | `i18n.resetTranslationsCache()` | ✅ | `i18n-manifest.test.ts` | Real package; next `t()` refetches `__LOCALES__`. The sim calls it on every deploy, `setTranslations()` and headless render |
 | `permissions` (egress/remote admin) | ❌ | — | Real shape ({ egress: get/set/deleteDomain/deleteGroup, remote: get/set }); all throw not-implemented. (The old sim-invented `permissions.check()` never existed upstream and was removed.) |
 | `FeatureFlags` class | ✅ | `bridge-protocol.test.ts` | Matches real shape (initialize/checkFlag/shutdown); every flag evaluates to its defaultValue — no flag backend in the sim. (The old lowercase `featureFlags` object never existed in real @forge/bridge and was removed.) |
-| `checkPermissions(required, runtime?)` | ✅ | `shim-contract-surface.test.ts` | Scope checks in full; external (egress URL) requirements throw not-implemented |
-| `createPermissionUtils(runtime)` | ✅ | — | hasScope/getScopes/etc. in full; canFetchFrom/canLoadResource throw not-implemented (need @forge/egress) |
+| `checkPermissions(required, runtime?)` | ✅ | `context-permissions-theme.test.ts` | Real package: scopes and external (egress URL) requirements both checked, against `context.permissions` when no runtime permissions are passed |
+| `createPermissionUtils(runtime)` | ✅ | — | Real package; `canFetchFrom` / `canLoadResource` match through `@forge/egress` |
 | `makeInvoke()` | ✅ | — | Typed factory over the same invoke function, like upstream |
 | `requestTeamworkGraph(query, vars?)` | ❌ | — | Exported, throws not-implemented — planned for 0.3 Teamwork Graph shim (#47) |
 | `fetchUserRecommendations(input)` | ❌ | — | Exported, throws not-implemented |

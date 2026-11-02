@@ -105,8 +105,10 @@ Every module receives these top-level fields:
 | `locale`          | `"en-US"`                          |                                                                                                  |
 | `timezone`        | host machine's timezone            |                                                                                                  |
 | `extension`       | `{ type: "<moduleType>" }`         | Module-specific data — see below.                                                               |
+| `theme`           | `{ colorMode: "light", light: "light", dark: "dark", spacing: "spacing" }` | The host's theme state. Headless it is light; under `forge-sim dev` it is whatever the page shows (`?theme=`, then the gear's color mode, then the OS preference), and a switch reaches a mounted `useTheme()` as the real `FORGE_CORE_THEME_CHANGED` event. |
+| `permissions`     | `{ scopes: [...], external: {...} }` | What the manifest grants: `permissions.scopes` (names only, either schema shape) and `permissions.external` as written. This is what the real `usePermissions()` / `checkPermissions()` check against, and the same object the backend's `@forge/api` `permissions.*` reads. Override it to model an installation that lags the manifest. |
 
-`license`, `theme`, `surfaceColor`, `userAccess`, and `permissions` are **not set by default**. They're recognized as canonical fields, so if you pass them via a context override they land at the top level (not inside `extension`), but a module that reads `context.license` without supplying one gets `undefined`, same as an unlicensed dev app on the real platform.
+`license`, `surfaceColor`, and `userAccess` are **not set by default**. They're recognized as canonical fields, so if you pass them via a context override they land at the top level (not inside `extension`), but a module that reads `context.license` without supplying one gets `undefined`, same as an unlicensed dev app on the real platform.
 
 ---
 

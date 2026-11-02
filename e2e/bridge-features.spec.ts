@@ -88,6 +88,21 @@ test.describe('Custom UI Bridge', () => {
     const ctx = JSON.parse(text!);
     // Context should have moduleKey matching our module
     expect(ctx.moduleKey ?? ctx.extension?.type).toBeTruthy();
+    // What the manifest grants, and the host theme: no ?theme=, no gear
+    // preference in a fresh browser context, Playwright's default color
+    // scheme is light.
+    expect(ctx.permissions).toEqual({ scopes: ['read:jira-work', 'read:confluence-space.summary'], external: {} });
+    expect(ctx.theme).toEqual({ colorMode: 'light', light: 'light', dark: 'dark', spacing: 'spacing' });
+  });
+
+  test('getContext().theme follows ?theme=dark, the real-Forge iframe convention', async ({ page }) => {
+    await page.goto(`${server.url}/module/test-panel/?theme=dark`);
+    await page.waitForFunction(() => (window as any).__bridge?.callBridge, { timeout: 10_000 });
+
+    await page.click('#btn-context');
+    await expect(page.locator('#context-result')).not.toBeEmpty({ timeout: 10_000 });
+    const ctx = JSON.parse((await page.locator('#context-result').textContent())!);
+    expect(ctx.theme.colorMode).toBe('dark');
   });
 
   // ── Modal (bridge consolidation) ─────────────────────────────────────
@@ -173,6 +188,20 @@ test.describe('UIKit Bridge', () => {
     // A missing locale is a 404 so the package raises ITS error, as in production.
     const missing = await page.request.get(`${server.url}/module/test-panel/__LOCALES__/xx-XX.json`);
     expect(missing.status()).toBe(404);
+  });
+
+  test('useTheme() follows ?theme= and the gear (FORGE_CORE_THEME_CHANGED); usePermissions() the manifest scopes', async ({ page }) => {
+    await page.goto(`${server.url}/module/test-panel/?theme=dark`);
+    await expect(page.getByText('theme:dark')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('perm:true')).toBeVisible();
+
+    // A fresh page without ?theme=: the gear owns the color mode, and a
+    // switch reaches the mounted hook as a theme-changed event, no reload.
+    await page.goto(`${server.url}/module/test-panel/`);
+    await expect(page.getByText('theme:light')).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'forge-sim settings' }).click();
+    await page.getByRole('button', { name: /^dark$/i }).click();
+    await expect(page.getByText('theme:dark')).toBeVisible({ timeout: 10_000 });
   });
 
   test('requestConfluence via button click updates UI', async ({ page }) => {

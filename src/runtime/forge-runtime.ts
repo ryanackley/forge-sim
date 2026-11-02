@@ -31,6 +31,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ForgeRuntime } from '@forge/api';
 import type { ForgeSimulator } from '../simulator.js';
+import { runtimePermissions } from '../manifest.js';
 
 type ExternalAuthMetaData = NonNullable<ForgeRuntime['externalAuth']>[number];
 type AppPermissions = NonNullable<ForgeRuntime['appContext']['permissions']>;
@@ -233,14 +234,11 @@ export function buildForgeRuntime(sim: ForgeSimulator): ForgeRuntime {
       } as unknown as ForgeRuntime['appContext']['installation'],
       ...(ctx.license !== undefined ? { license: ctx.license as ForgeRuntime['appContext']['license'] } : {}),
       // getAppContext() re-wraps this in its own RuntimePermissions, reading
-      // only .scopes/.external — a plain object satisfies it. Constructing
-      // the real class would need a VALUE import from @forge/api, which the
-      // vitest alias would resolve to our shim.
-      permissions: {
-        scopes: manifest?.permissions ?? [],
-        external: (manifest?.raw as { permissions?: { external?: unknown } } | undefined)
-          ?.permissions?.external ?? {},
-      } as unknown as AppPermissions,
+      // only .scopes/.external — a plain object satisfies it. The same
+      // object reaches the frontend as view.getContext().permissions
+      // (src/context.ts), so both packages answer one permission question
+      // the same way.
+      permissions: runtimePermissions(manifest) as unknown as AppPermissions,
     },
     ...(ctx.accountId !== undefined ? { aaid: ctx.accountId as string } : {}),
     lambdaContext: {
