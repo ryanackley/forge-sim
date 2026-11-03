@@ -14,7 +14,7 @@ import {
   detectModuleType,
   type DetectedModule,
 } from '../dev-command.js';
-import { buildDefaultContext } from '../context.js';
+import { buildDefaultContext, customFieldId } from '../context.js';
 
 // ── Manifest Parsing ──────────────────────────────────────────────────
 
@@ -57,7 +57,8 @@ app:
     expect(view!.type).toBe('jira:customField');
     expect(view!.viewMode).toBe('view');
     expect(view!.resourceKey).toBe('sp-view');
-    expect(view!.fieldType).toBe('number');
+    expect(view!.fieldDataType).toBe('number');
+    expect(view!.manifestKey).toBe('story-points');
     expect(view!.title).toBe('Story Points (View)');
     expect(view!.resolverFunctionKey).toBe('resolver');
 
@@ -67,7 +68,8 @@ app:
     expect(edit!.type).toBe('jira:customField');
     expect(edit!.viewMode).toBe('edit');
     expect(edit!.resourceKey).toBe('sp-edit');
-    expect(edit!.fieldType).toBe('number');
+    expect(edit!.fieldDataType).toBe('number');
+    expect(edit!.manifestKey).toBe('story-points');
     expect(edit!.title).toBe('Story Points (Edit)');
   });
 
@@ -105,6 +107,87 @@ app:
     expect(view.readOnly).toBe(true);
     // No edit sub-module
     expect(modules.find((m) => m.key === 'computed-score--edit')).toBeUndefined();
+  });
+
+  it('a readOnly field with an edit resource gets no edit sub-module, with a warning', () => {
+    // Read-only fields aren't editable by users through the UI or the Edit
+    // issue REST API, so Jira never renders the edit entry point.
+    const manifest = parseManifestContent(`
+modules:
+  jira:customField:
+    - key: locked-score
+      name: Locked Score
+      description: Computed by the app
+      type: number
+      readOnly: true
+      resolver:
+        function: resolver
+      view:
+        resource: score-view
+        render: native
+        experience:
+          - issue-view
+      edit:
+        resource: score-edit
+        render: native
+        experience:
+          - issue-view
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: score-view
+    path: src/view.tsx
+  - key: score-edit
+    path: src/edit.tsx
+app:
+  runtime:
+    name: nodejs22.x
+`);
+    expect(manifest.uiModules.map((m) => m.key)).toEqual(['locked-score--view']);
+    expect(manifest.uiModules[0].readOnly).toBe(true);
+    const warning = manifest.warnings.find((w) => w.message.includes('"locked-score"') && w.message.includes('readOnly'));
+    expect(warning?.level).toBe('warning');
+    expect(warning?.message).toContain('"locked-score--edit" is not registered');
+    // The ignored entry point draws no "no edit.experience" warning either.
+    expect(manifest.warnings.find((w) => w.message.includes('edit.experience'))).toBeUndefined();
+  });
+
+  it('records each entry point\'s experience list on its sub-module', () => {
+    const manifest = parseManifestContent(`
+modules:
+  jira:customField:
+    - key: exp-field
+      name: Exp Field
+      description: Experiences
+      type: string
+      resolver:
+        function: resolver
+      view:
+        resource: v
+        render: native
+        experience:
+          - issue-view
+          - portal-view
+      edit:
+        resource: e
+        render: native
+        experience:
+          - issue-create
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: v
+    path: src/view.tsx
+  - key: e
+    path: src/edit.tsx
+app:
+  runtime:
+    name: nodejs22.x
+`);
+    expect(manifest.uiModules.find((m) => m.key === 'exp-field--view')!.experience).toEqual(['issue-view', 'portal-view']);
+    expect(manifest.uiModules.find((m) => m.key === 'exp-field--edit')!.experience).toEqual(['issue-create']);
   });
 
   it('should extract value function key', () => {
@@ -356,7 +439,7 @@ describe('custom field module picker', () => {
         title: mod.title,
         resourceKey: mod.resourceKey || 'main',
         viewMode: mod.viewMode,
-        fieldType: mod.fieldType,
+        fieldDataType: mod.fieldDataType,
         readOnly: mod.readOnly,
       } as ManifestUIModule,
       resourcePath: '/fake/path',
@@ -366,8 +449,8 @@ describe('custom field module picker', () => {
 
   it('should group view and edit into a single clickable row', () => {
     const modules: DetectedModule[] = [
-      makeMockDetected({ key: 'points--view', type: 'jira:customField', title: 'Points (View)', viewMode: 'view', fieldType: 'number' }),
-      makeMockDetected({ key: 'points--edit', type: 'jira:customField', title: 'Points (Edit)', viewMode: 'edit', fieldType: 'number' }),
+      makeMockDetected({ key: 'points--view', type: 'jira:customField', title: 'Points (View)', viewMode: 'view', fieldDataType: 'number' }),
+      makeMockDetected({ key: 'points--edit', type: 'jira:customField', title: 'Points (Edit)', viewMode: 'edit', fieldDataType: 'number' }),
     ];
 
     const html = generateModulePickerHtml(modules);
@@ -388,7 +471,7 @@ describe('custom field module picker', () => {
 
   it('should show view-only field as single row', () => {
     const modules: DetectedModule[] = [
-      makeMockDetected({ key: 'score--view', type: 'jira:customField', title: 'Score (View)', viewMode: 'view', fieldType: 'number' }),
+      makeMockDetected({ key: 'score--view', type: 'jira:customField', title: 'Score (View)', viewMode: 'view', fieldDataType: 'number' }),
     ];
 
     const html = generateModulePickerHtml(modules);
@@ -400,8 +483,8 @@ describe('custom field module picker', () => {
   it('should show regular modules alongside custom field modules', () => {
     const modules: DetectedModule[] = [
       makeMockDetected({ key: 'my-panel', type: 'jira:issuePanel', title: 'My Panel' }),
-      makeMockDetected({ key: 'field--view', type: 'jira:customField', title: 'Field (View)', viewMode: 'view', fieldType: 'string' }),
-      makeMockDetected({ key: 'field--edit', type: 'jira:customField', title: 'Field (Edit)', viewMode: 'edit', fieldType: 'string' }),
+      makeMockDetected({ key: 'field--view', type: 'jira:customField', title: 'Field (View)', viewMode: 'view', fieldDataType: 'string' }),
+      makeMockDetected({ key: 'field--edit', type: 'jira:customField', title: 'Field (Edit)', viewMode: 'edit', fieldDataType: 'string' }),
     ];
 
     const html = generateModulePickerHtml(modules);
@@ -412,56 +495,174 @@ describe('custom field module picker', () => {
 });
 
 // ── Context ───────────────────────────────────────────────────────────
+//
+// What an entry point is handed, per the module reference's "Extension data"
+// table: entryPoint, fieldId, fieldType (the field type's ARI), fieldValue
+// (typed as the field's data type), renderContext, experience — and
+// context.moduleKey is the manifest module's key, not the sub-module's.
 
 describe('custom field context', () => {
-  it('should include fieldValue for number type', () => {
-    const ctx = buildDefaultContext('points--view', 'jira:customField', null, { fieldType: 'number' });
-    expect(ctx.extension.fieldValue).toBe(42);
-    expect(ctx.extension.fieldType).toBe('number');
+  const manifest = parseManifestContent(`
+modules:
+  jira:customField:
+    - key: points
+      name: Points
+      description: Story points
+      type: number
+      resolver:
+        function: resolver
+      view:
+        resource: v
+        render: native
+        experience:
+          - issue-view
+      edit:
+        resource: e
+        render: native
+        experience:
+          - issue-create
+          - issue-transition
+    - key: owner
+      name: Owner
+      description: A user
+      type: user
+      view:
+        resource: v
+        render: native
+    - key: team
+      name: Team
+      description: A group
+      type: group
+      view:
+        resource: v
+        render: native
+    - key: due
+      name: Due
+      description: A date
+      type: date
+      view:
+        resource: v
+        render: native
+    - key: seen
+      name: Seen
+      description: A datetime
+      type: datetime
+      view:
+        resource: v
+        render: native
+    - key: data
+      name: Data
+      description: An object
+      type: object
+      view:
+        resource: v
+        render: native
+    - key: label
+      name: Label
+      description: A string
+      type: string
+      view:
+        resource: v
+        render: native
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: v
+    path: src/view.tsx
+  - key: e
+    path: src/edit.tsx
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/cf-context-app
+`);
+  const ctxFor = (key: string, extra?: Record<string, any>) =>
+    buildDefaultContext(key, 'jira:customField', null, extra, manifest);
+
+  it('reports the manifest key and the placement Jira describes to the view entry point', () => {
+    const ctx = ctxFor('points--view');
+    expect(ctx.moduleKey).toBe('points');
+    expect(ctx.extension).toEqual({
+      type: 'jira:customField',
+      entryPoint: 'view',
+      fieldId: customFieldId('points'),
+      fieldType: 'ari:cloud:ecosystem::extension/cf-context-app/sim-env/static/points',
+      renderContext: 'issue-view',
+      experience: 'issue-view',
+      fieldValue: 42,
+    });
   });
 
-  it('should include fieldValue for string type', () => {
-    const ctx = buildDefaultContext('name--edit', 'jira:customField', null, { fieldType: 'string' });
-    expect(ctx.extension.fieldValue).toBe('Sample value');
-    expect(ctx.extension.fieldType).toBe('string');
+  it('the edit entry point names itself and places itself by its own experience list', () => {
+    const ctx = ctxFor('points--edit');
+    expect(ctx.moduleKey).toBe('points');
+    expect(ctx.extension.entryPoint).toBe('edit');
+    expect(ctx.extension.fieldId).toBe(customFieldId('points'));
+    expect(ctx.extension.renderContext).toBe('issue-create');
+    expect(ctx.extension.experience).toBe('issue-create');
   });
 
-  it('should include fieldValue for user type', () => {
-    const ctx = buildDefaultContext('assignee--view', 'jira:customField', null, { fieldType: 'user' });
-    expect(ctx.extension.fieldValue).toHaveProperty('accountId');
-    expect(ctx.extension.fieldValue).toHaveProperty('displayName');
+  it('fieldValue is a sample of the declared data type', () => {
+    expect(ctxFor('points--view').extension.fieldValue).toBe(42);
+    expect(ctxFor('label--view').extension.fieldValue).toBe('Sample value');
+    expect(ctxFor('owner--view').extension.fieldValue).toEqual({ accountId: 'sim-user-001', displayName: 'Sim User' });
+    expect(ctxFor('team--view').extension.fieldValue).toEqual({ groupId: 'sim-group-001', name: 'Sim Group' });
+    expect(ctxFor('due--view').extension.fieldValue).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(ctxFor('seen--view').extension.fieldValue).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(typeof ctxFor('data--view').extension.fieldValue).toBe('object');
   });
 
-  it('should include fieldValue for date type', () => {
-    const ctx = buildDefaultContext('due--view', 'jira:customField', null, { fieldType: 'date' });
-    expect(ctx.extension.fieldValue).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  it('never exposes the data type as fieldType', () => {
+    expect(ctxFor('points--view').extension.fieldType).not.toBe('number');
+    expect(ctxFor('label--view').extension.fieldType).toMatch(/^ari:cloud:ecosystem::extension\//);
   });
 
-  it('should include fieldValue for datetime type', () => {
-    const ctx = buildDefaultContext('created--view', 'jira:customField', null, { fieldType: 'datetime' });
-    expect(ctx.extension.fieldValue).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  it('keys the caller sets win; the rest are filled in', () => {
+    const ctx = ctxFor('points--view', { fieldValue: 0, renderContext: 'issue-create' });
+    expect(ctx.extension.fieldValue).toBe(0);
+    expect(ctx.extension.renderContext).toBe('issue-create');
+    expect(ctx.extension.entryPoint).toBe('view');
+    expect(ctx.extension.fieldId).toBe(customFieldId('points'));
   });
 
-  it('should include fieldValue for object type', () => {
-    const ctx = buildDefaultContext('data--view', 'jira:customField', null, { fieldType: 'object' });
-    expect(typeof ctx.extension.fieldValue).toBe('object');
-  });
-
-  it('should default to string type when not specified', () => {
+  it('a key the manifest does not know still gets the placement keys', () => {
     const ctx = buildDefaultContext('field--view', 'jira:customField');
+    expect(ctx.moduleKey).toBe('field--view');
+    expect(ctx.extension.entryPoint).toBe('view');
+    expect(ctx.extension.fieldId).toBe(customFieldId('field--view'));
+    expect(ctx.extension.fieldType).toBe('ari:cloud:ecosystem::extension/sim-app/sim-env/static/field--view');
     expect(ctx.extension.fieldValue).toBe('Sample value');
-    expect(ctx.extension.fieldType).toBe('string');
   });
 
-  it('should not add fieldValue for non-custom-field modules', () => {
+  it('should not add field keys for non-custom-field modules', () => {
     const ctx = buildDefaultContext('my-panel', 'jira:issuePanel');
-    expect(ctx.extension.fieldValue).toBeUndefined();
-    expect(ctx.extension.fieldType).toBeUndefined();
+    expect(ctx.extension).toEqual({ type: 'jira:issuePanel' });
   });
 
-  it('should work for customFieldType too', () => {
-    const ctx = buildDefaultContext('type--view', 'jira:customFieldType', null, { fieldType: 'number' });
+  it('treats jira:customFieldType the same way', () => {
+    const typed = parseManifestContent(`
+modules:
+  jira:customFieldType:
+    - key: score
+      name: Score
+      description: A score
+      type: number
+      view:
+        resource: v
+        render: native
+resources:
+  - key: v
+    path: src/view.tsx
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/cf-type-app
+`);
+    const ctx = buildDefaultContext('score--view', 'jira:customFieldType', null, undefined, typed);
+    expect(ctx.moduleKey).toBe('score');
     expect(ctx.extension.fieldValue).toBe(42);
+    expect(ctx.extension.fieldType).toBe('ari:cloud:ecosystem::extension/cf-type-app/sim-env/static/score');
   });
 });
 
@@ -474,14 +675,14 @@ describe('custom field context', () => {
 // + entry contract; the parent-page UI is covered by module-page.test.tsx.
 
 describe('custom field combined page', () => {
-  function cfModule(key: string, title: string, fieldType: string): DetectedModule {
+  function cfModule(key: string, title: string, fieldDataType: string): DetectedModule {
     return {
       module: {
         key,
         type: 'jira:customField',
         title,
         resourceKey: 'main',
-        fieldType,
+        fieldDataType,
       } as ManifestUIModule,
       resourcePath: '/fake/path',
       mode: 'uikit',
@@ -499,7 +700,7 @@ describe('custom field combined page', () => {
     expect(g.baseKey).toBe('priority-score');
     expect(g.surface).toBe('customField');
     expect(g.title).toBe('Priority Score');
-    expect(g.fieldType).toBe('number');
+    expect(g.fieldDataType).toBe('number');
     expect(g.modes.map((m) => m.mode)).toEqual(['view', 'edit']);
     expect(g.modes.map((m) => m.label)).toEqual(['View', 'Edit']);
   });
@@ -524,7 +725,7 @@ describe('custom field combined page', () => {
     expect(groups[0].modes.map((m) => m.mode)).toEqual(['edit']);
   });
 
-  it('generates an entry that mounts ForgeSimModulePage with the field type in props', () => {
+  it('generates an entry that mounts ForgeSimModulePage with the data type in props (the renderer\'s fieldType prop)', () => {
     const [group] = computeModulePageGroups([
       cfModule('priority-score--view', 'Priority Score (View)', 'number'),
       cfModule('priority-score--edit', 'Priority Score (Edit)', 'number'),

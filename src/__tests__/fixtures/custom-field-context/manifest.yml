@@ -1,0 +1,50 @@
+modules:
+  jira:customFieldType:
+    - key: risk-score
+      name: Risk Score
+      description: Weighted risk score for the issue
+      type: number
+      resolver:
+        function: resolver
+      view:
+        resource: view-resource
+        render: native
+        experience:
+          - issue-view
+          - portal-view
+      edit:
+        resource: edit-resource
+        render: native
+        experience:
+          - issue-create
+          - issue-transition
+    - key: review-note
+      name: Review Note
+      description: Set by the app from issue events; users never edit it
+      type: string
+      readOnly: true
+      resolver:
+        function: resolver
+      view:
+        resource: view-resource
+        render: native
+        experience:
+          - issue-view
+      edit:
+        resource: edit-resource
+        render: native
+        experience:
+          - issue-view
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: view-resource
+    path: src/view.tsx
+  - key: edit-resource
+    path: src/edit.tsx
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/custom-field-context-test
+  name: Custom Field Context Test

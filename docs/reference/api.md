@@ -1128,6 +1128,18 @@ await sim.ui.render('pet-card', { macroConfig: { name: 'Rex', age: 5 } });
 
 A bonus diagnostic: if you `render()` a macro module before calling `setMacroConfig` and `useConfig()` returns `{}`, forge-sim emits a hint suggesting `setMacroConfig`; surface this when triaging "why is my macro empty?" tests.
 
+For Jira custom fields (`jira:customField` / `jira:customFieldType`), the value the host holds for the field:
+
+```typescript no-check
+// What an edit entry point's view.submit(value) stored for the issue — undefined if none
+sim.ui.getFieldValue(fieldKey: string, issueKey?: string): unknown
+
+// Seed it before a render; the next render of either entry point reports it as extension.fieldValue
+sim.ui.setFieldValue(fieldKey: string, value: unknown, issueKey?: string): void
+```
+
+`fieldKey` is the manifest module key (`priority-score`); a `--view` / `--edit` key names the same field. Without an `issueKey` the value belongs to renders that name no issue. An explicit `context: { fieldValue }` on the render wins over the stored value. See [module contexts § Custom Fields](module-contexts.md#custom-fields) for the rest of the entry-point context.
+
 ---
 
 ## `sim.i18n` — Translations

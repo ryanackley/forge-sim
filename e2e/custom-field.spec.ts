@@ -98,6 +98,28 @@ test.describe('Custom Fields', () => {
     await page.waitForTimeout(500);
   });
 
+  // ── Entry-point context ─────────────────────────────────────────────
+  // One manifest module, two entry points: the frame is addressed as
+  // priority-score--view but the context says moduleKey priority-score,
+  // entryPoint view, and a customfield_<n> id, as Jira's does.
+
+  test('view context reports the manifest key, the entry point and a field id', async ({ page }) => {
+    await page.goto(`${server.url}/module/priority-score--view/`);
+    await expect(page.getByText('module:priority-score', { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText('entry:view', { exact: true })).toBeVisible();
+    await expect(page.getByText(/^field:customfield_\d{5}$/)).toBeVisible();
+  });
+
+  test('a saved value is the view\'s value on the next load', async ({ page }) => {
+    await page.goto(`${server.url}/module/priority-score--edit/`);
+    await expect(page.getByText('Edit Score:')).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('textbox').first().fill('64');
+    await page.getByRole('button', { name: 'Save' }).click();
+
+    await page.goto(`${server.url}/module/priority-score--view/`);
+    await expect(page.getByText('current-value:64', { exact: true })).toBeVisible({ timeout: 20_000 });
+  });
+
   // ── Iframe tests (headed only) ─────────────────────────────────────
   // These require --headed because headless Chromium hits
   // ERR_INSUFFICIENT_RESOURCES with Atlaskit's dependency count.

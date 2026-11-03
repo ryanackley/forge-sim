@@ -15,7 +15,7 @@ import { SimulatedResolver, type InvokeRoute } from './resolver.js';
 import { SimulatedProductApi } from './product-api.js';
 import { SimulatedForgeSQL, type ForgeSQLOptions } from './forge-sql.js';
 import { FunctionRegistry, functionTypeHasUser, type ForgeFunctionType } from './function-registry.js';
-import { parseManifest, parseManifestContent, type ParsedManifest } from './manifest.js';
+import { parseManifest, parseManifestContent, contextModuleKey, type ParsedManifest } from './manifest.js';
 import {
   validateManifestContent,
   validateManifestFile,
@@ -684,11 +684,16 @@ export class ForgeSimulator {
       : { ...this.buildFunctionContext(fnType), ...(contextOverride ?? {}) };
 
     // `req.context.moduleKey` and `getAppContext().moduleKey` describe the
-    // same invocation, so a resolved module key reaches both.
+    // same invocation, so a resolved module key reaches both — as the
+    // manifest names it: a sub-module (`--view` / `--edit` / `--config`)
+    // routes under its own key, but the platform has one module there.
     const attributedModuleKey = invocationCtx.moduleKey ?? this.currentModuleKey;
+    const reportedModuleKey = attributedModuleKey === undefined
+      ? undefined
+      : contextModuleKey(this.manifest, attributedModuleKey);
     const resolverOverride =
-      attributedModuleKey !== undefined && contextOverride?.moduleKey === undefined
-        ? { ...(contextOverride ?? {}), moduleKey: attributedModuleKey }
+      reportedModuleKey !== undefined && contextOverride?.moduleKey === undefined
+        ? { ...(contextOverride ?? {}), moduleKey: reportedModuleKey }
         : contextOverride;
 
     // Calling convention, from the function-arguments reference: every
@@ -737,7 +742,7 @@ export class ForgeSimulator {
         {
           invocationId: `sim-invocation-${randomUUID()}`,
           functionKey,
-          moduleKey: invocationCtx.moduleKey,
+          moduleKey: reportedModuleKey ?? invocationCtx.moduleKey,
           moduleType: fnType,
           startMs,
           timeoutMs: budgetSeconds * 1000,

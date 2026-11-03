@@ -438,7 +438,7 @@ Frontend API for Custom UI and UI Kit apps (runs in the iframe). **The real pack
 | API | Status | Tests | Notes |
 |-----|--------|-------|-------|
 | `view.getContext()` | ✅ | `custom-ui-e2e.test.ts`, `dev-server-theme-permissions.test.ts` | Full ForgeContext: accountId, cloudId, locale, timezone, `theme` (the host's), `permissions` (the manifest's grants), extension data; `license` only when overridden. Hydrates via product API for Jira Issue + Confluence Content modules |
-| `view.submit(payload)` | ✅ | `modal-bridge.test.ts` | In modal: postMessage to parent → closes overlay → fires onClose. Outside modal: RPC to backend |
+| `view.submit(payload)` | ✅ | `modal-bridge.test.ts`, `custom-field-context.test.ts`, `dev-server-custom-field.test.ts` | In modal: postMessage to parent → closes overlay → fires onClose. Outside modal: RPC to backend. From a custom field's edit entry point: the value is stored for the field and issue and reported as `extension.fieldValue` by the next render of either entry point, on every channel (`sim.ui.getFieldValue`). |
 | `view.close(payload)` | ✅ | `modal-bridge.test.ts` | Same as submit — postMessage in modal, RPC otherwise |
 | `view.onClose(callback)` | ✅ | `modal-bridge.test.ts` | Stores callback, fires when modal closes |
 | `view.open()` | 🔇 | — | No-op |
@@ -621,7 +621,7 @@ Module types recognized by forge-sim manifest parser.
 | `jira:workflowValidator` | ⚠️ | Config UI renders (create/edit/view resources), function invocable. No workflow transition simulation. |
 | `jira:workflowCondition` | ⚠️ | Config UI renders, function invocable. No workflow transition simulation. |
 | `jira:workflowPostFunction` | ⚠️ | Config UI renders, function invocable. No workflow transition simulation. |
-| `jira:customField` | ✅ | View/edit sub-module extraction, grouped module picker, mock fieldValue in context. Jira Expressions (formatter, `edit.validation.expression`) not evaluated. |
+| `jira:customField` | ✅ | View/edit sub-module extraction, grouped module picker. Entry-point context as Jira hands it: manifest key as `moduleKey`, `entryPoint`, stable `fieldId`, the field type's ARI as `fieldType`, `renderContext` / `experience`, data-typed `fieldValue`; submitted values stored per field and issue; `readOnly` fields have no edit entry point. Jira Expressions (formatter, `edit.validation.expression`) not evaluated; `contextConfig`, bulk-edit, transition and portal keys not modelled. |
 | `jira:customFieldType` | ✅ | Same as customField. Schema validation not enforced locally. |
 | `jira:command` | ⚠️ | Parsed, page targets, resource-based commands. No command palette simulation. |
 

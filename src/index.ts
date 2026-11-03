@@ -26,7 +26,7 @@ export { SimulatedResolver } from './resolver.js';
 // from '@forge/api' instead; forge-sim serves the real implementation.
 export { SimulatedProductApi, mockResponse, MOCK_RESPONSE_MARKER } from './product-api.js';
 export type { MockResponseTag } from './product-api.js';
-export { parseManifest, parseManifestContent, runtimePermissions } from './manifest.js';
+export { parseManifest, parseManifestContent, runtimePermissions, contextModuleKey, appUuid, CUSTOM_FIELD_MODULE_TYPES } from './manifest.js';
 export { deploy, DeployError } from './deployer.js';
 export type { DeployOptions, DeployResult, DeployScheduledTriggerFire } from './deployer.js';
 export type { TypeCheckError } from './type-checker.js';
@@ -105,7 +105,7 @@ export type {
 // UI rendering (SimulatorUI is the primary API — access via sim.ui.*)
 export { SimulatorUI } from './ui/index.js';
 export type { ForgeDoc, BridgeCall } from './ui/index.js';
-export { buildForgeContext, buildDefaultContext, themeState } from './context.js';
+export { buildForgeContext, buildDefaultContext, themeState, customFieldId, customFieldTypeAri, contextIssueKey } from './context.js';
 export type { ForgeContext, ForgeThemeState, ForgeColorMode, RenderContextOptions, ContextOverride } from './context.js';
 
 // Backward-compat UI exports (deprecated — prefer sim.ui.*)

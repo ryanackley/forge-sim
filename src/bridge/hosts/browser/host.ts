@@ -160,8 +160,10 @@ export function createBrowserHost(options: BrowserHostOptions): BridgeHost {
         window.parent.postMessage({ type: 'forge-sim-modal-submit', payload }, '*');
         return undefined;
       }
+      // contextOptions name the placement (the --issue the frame rendered
+      // on), so a custom field value is stored against the right issue.
       return transport.rpc('viewSubmit', {
-        payload, moduleKey: getModuleKey(), submitTree: options.getSubmitTree?.(),
+        payload, moduleKey: getModuleKey(), submitTree: options.getSubmitTree?.(), contextOptions: getContextOptions(),
       });
     },
     async close(payload) {

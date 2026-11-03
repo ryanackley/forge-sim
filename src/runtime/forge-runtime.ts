@@ -31,7 +31,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ForgeRuntime } from '@forge/api';
 import type { ForgeSimulator } from '../simulator.js';
-import { runtimePermissions } from '../manifest.js';
+import { runtimePermissions, appUuid } from '../manifest.js';
 
 type ExternalAuthMetaData = NonNullable<ForgeRuntime['externalAuth']>[number];
 type AppPermissions = NonNullable<ForgeRuntime['appContext']['permissions']>;
@@ -101,8 +101,7 @@ const noopMetrics: ForgeRuntime['metrics'] = {
  * the ARI double-prefixes every ARI the real builders derive from it.
  */
 function appIdFrom(sim: ForgeSimulator): string {
-  const ari = (sim.getManifest()?.raw.app as { id?: string } | undefined)?.id;
-  return ari?.split('/').pop() || 'sim-app';
+  return appUuid(sim.getManifest());
 }
 
 /**

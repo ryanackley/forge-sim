@@ -111,6 +111,28 @@ export function runtimePermissions(manifest: ParsedManifest | null | undefined):
   };
 }
 
+/** The module types whose `view` / `edit` entry points become `--view` / `--edit` sub-modules. */
+export const CUSTOM_FIELD_MODULE_TYPES: ReadonlySet<string> = new Set(['jira:customField', 'jira:customFieldType']);
+
+/**
+ * The key `context.moduleKey` reports for an addressing key: the manifest
+ * module's key when `key` names a sub-module the parser split out of it,
+ * the key itself otherwise.
+ */
+export function contextModuleKey(manifest: ParsedManifest | null | undefined, key: string): string {
+  const mod = manifest?.uiModules.find((m) => m.key === key);
+  return mod?.manifestKey ?? key;
+}
+
+/**
+ * `app.id` is `ari:cloud:ecosystem::app/<uuid>`; the bare uuid is what every
+ * ARI the platform derives from the app starts from. Sim fallback without one.
+ */
+export function appUuid(manifest: ParsedManifest | null | undefined): string {
+  const ari = (manifest?.raw.app as { id?: string } | undefined)?.id;
+  return ari?.split('/').pop() || 'sim-app';
+}
+
 export interface ManifestAction {
   key: string;
   name: string;
@@ -223,13 +245,30 @@ export interface ManifestUIModule {
   render?: string;
   /** Icon URL or resource reference (e.g. "resource:main;icons/icon.svg" or absolute URL) */
   icon?: string;
-  /** For jira:globalBackgroundScript — which experiences this script runs on */
+  /**
+   * For a sub-module the parser splits out of one manifest module (a custom
+   * field's `--view` / `--edit`, a macro's `--view` / `--config`): that
+   * manifest module's key. `key` addresses the sub-module (render, the dev
+   * URL, MCP); `manifestKey` is what the platform reports as
+   * `context.moduleKey`, since Forge has one module with several entry
+   * points. Unset when `key` already is the manifest key — contextModuleKey().
+   */
+  manifestKey?: string;
+  /**
+   * For jira:globalBackgroundScript, the experiences the script runs on; for
+   * a custom field sub-module, the entry point's `experience` list.
+   */
   experience?: string[];
   // ── Custom Field Properties ──
   /** For jira:customField / jira:customFieldType / macro sub-modules */
   viewMode?: 'view' | 'edit' | 'create' | 'config';
-  /** The data type of the custom field (number, string, user, etc.) */
-  fieldType?: string;
+  /**
+   * The field's data type as declared (`type:` — number, string, user, ...).
+   * Sim-internal: it picks the default `fieldValue` and the dev page badge.
+   * It is not `extension.fieldType`, which Forge fills with the field type's
+   * ARI (customFieldTypeAri in src/context.ts).
+   */
+  fieldDataType?: string;
   /** The key of the value function (computes field value from issue data) */
   valueFunctionKey?: string;
   /** Whether the field is read-only */
@@ -580,7 +619,7 @@ export function parseManifestContent(content: string): ParsedManifest {
   ]);
 
   // Module types with nested resource patterns (view.resource / edit.resource)
-  const CUSTOM_FIELD_TYPES = new Set(['jira:customField', 'jira:customFieldType']);
+  const CUSTOM_FIELD_TYPES = CUSTOM_FIELD_MODULE_TYPES;
 
   // Track command modules that reference existing pages (for dedup)
   const commandPageTargets: Array<{ key: string; title: string; targetPage: string; shortcut?: string }> = [];
@@ -768,6 +807,11 @@ export function parseManifestContent(content: string): ParsedManifest {
         const resolverFunctionKey = mod.resolver?.function;
         const endpointKey = mod.resolver?.endpoint;
         const valueFnKey = mod.value?.function || mod.view?.value?.function;
+        const readOnly = mod.readOnly === true;
+        const experienceList = (entry: any): string[] | undefined =>
+          Array.isArray(entry?.experience) && entry.experience.length > 0
+            ? entry.experience.filter((e: unknown): e is string => typeof e === 'string')
+            : undefined;
 
         // View sub-module
         const viewResource = mod.view?.resource || mod.resource;
@@ -775,30 +819,47 @@ export function parseManifestContent(content: string): ParsedManifest {
           uiModules.push({
             type: moduleType,
             key: `${mod.key}--view`,
+            manifestKey: mod.key,
             title: `${baseName} (View)`,
             resolverFunctionKey,
             endpointKey,
             resourceKey: viewResource,
             viewMode: 'view',
-            fieldType: mod.type,
+            fieldDataType: mod.type,
+            experience: experienceList(mod.view),
             valueFunctionKey: valueFnKey,
-            readOnly: mod.readOnly === true,
+            readOnly,
           });
         }
 
-        // Edit sub-module (optional — not all custom fields have edit UI)
+        // Edit sub-module (optional — not all custom fields have edit UI).
+        // A read-only field has none in Jira: "Read-only fields ... aren't
+        // editable by users, neither through the UI nor the Edit issue REST
+        // API" (manifest-reference/modules/jira-custom-field/ § Read-only
+        // fields), so its edit entry point is never rendered and the sim
+        // registers no sub-module for it.
         const editResource = mod.edit?.resource;
-        if (editResource) {
+        if (editResource && readOnly) {
+          warnings.push({
+            level: 'warning',
+            message: `Custom field "${mod.key}" is readOnly but declares an edit resource. ` +
+              `Read-only fields aren't editable by users through the UI or the Edit issue REST API, ` +
+              `so Jira never renders the edit entry point; "${mod.key}--edit" is not registered. ` +
+              `Remove \`edit:\` or set \`readOnly: false\`.`,
+          });
+        } else if (editResource) {
           uiModules.push({
             type: moduleType,
             key: `${mod.key}--edit`,
+            manifestKey: mod.key,
             title: `${baseName} (Edit)`,
             resolverFunctionKey,
             endpointKey,
             resourceKey: editResource,
             viewMode: 'edit',
-            fieldType: mod.type,
-            readOnly: mod.readOnly === true,
+            fieldDataType: mod.type,
+            experience: experienceList(mod.edit),
+            readOnly,
           });
         }
 
@@ -822,7 +883,7 @@ export function parseManifestContent(content: string): ParsedManifest {
               `Add view.experience (e.g. ["issue-view"]) to your manifest.`,
           });
         }
-        if (editResource && (!Array.isArray(editExperience) || editExperience.length === 0)) {
+        if (editResource && !readOnly && (!Array.isArray(editExperience) || editExperience.length === 0)) {
           warnings.push({
             level: 'warning',
             message: `Custom field "${mod.key}" has an edit resource but no edit.experience. ` +
@@ -863,6 +924,7 @@ export function parseManifestContent(content: string): ParsedManifest {
           uiModules.push({
             type: moduleType,
             key: `${mod.key}--view`,
+            manifestKey: mod.key,
             title: `${baseTitle} (View)`,
             resolverFunctionKey,
             endpointKey,
@@ -874,6 +936,7 @@ export function parseManifestContent(content: string): ParsedManifest {
           uiModules.push({
             type: moduleType,
             key: `${mod.key}--config`,
+            manifestKey: mod.key,
             title: `${baseTitle} (Config)`,
             resolverFunctionKey,
             endpointKey,

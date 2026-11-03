@@ -286,3 +286,20 @@ on every channel (errors as deploy errors, warnings as warnings, the declared de
 `docs/reference/implementation-matrix.md` kept) or port the four source-scanning rules; whether
 the SQL seam should answer `APP_NOT_ENABLED` without `modules.sql` (unmeasured against Forge);
 and whether documented limits with no lint rule (five scheduled triggers per app) should warn.
+
+## Custom field placements beyond the issue view's view and edit entry points
+
+`jira:customField` / `jira:customFieldType` contexts now carry what Jira hands the view and edit
+entry points on the issue view (`applyCustomFieldDefaults` in `src/context.ts`), and a submitted
+value is stored per field and issue. Not modelled: the `contextConfig` entry point
+(`configurationId`, `configuration`, `fieldContextId`, and its `view.submit({ configuration, schema })`),
+the bulk-edit experience (`issues` / `projects` arrays), the transition and portal keys
+(`issueTransition.id`, `portal.id`, `request.typeId`), `edit.validation.expression` and the parser /
+formatter expressions on submit (Jira expressions, not evaluated anywhere in the sim), and the Edit
+issue mock's refusal to write a `readOnly` field (`PUT /rest/api/3/issue/{key}` accepts it). Left
+because each needs its own placement model or an expression evaluator. A fix must decide whether
+`renderContext` becomes a render option that selects the experience, and whether an entry point
+whose `experience` list excludes the selected one should refuse to render (Jira falls back to the
+built-in control there); whether the value store should also answer `GET /rest/api/3/issue/{key}`
+under the field's `customfield_<n>` id and accept the private field update API; and whether to
+evaluate Jira expressions at all.

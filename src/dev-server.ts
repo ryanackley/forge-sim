@@ -19,7 +19,8 @@ import { watch } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import type { ForgeDoc } from './ui/bridge.js';
 import { normalizeBridgeHeaders } from './ui/bridge.js';
-import { themeState, type ForgeColorMode } from './context.js';
+import { themeState, contextIssueKey, restampSubModuleContext, type ForgeColorMode, type ForgeContext } from './context.js';
+import { CUSTOM_FIELD_MODULE_TYPES } from './manifest.js';
 import {
   getSeededUsers,
   getSeededUserByAccountId,
@@ -236,9 +237,6 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
   let lastRawDoc: ForgeDoc | null = null;
   let watcher: ReturnType<typeof watch> | null = null;
 
-  // ── Custom field value store (persists across view/edit tab switches) ──
-  const fieldValues = new Map<string, any>();
-
   // ── Macro config store (persists across view/config tab switches) ─────
   // Keyed by macro base key; value is the saved config object.
   const macroConfigs = new Map<string, Record<string, any>>();
@@ -402,10 +400,15 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       // dev-mode context and stays.
       const reqModule = simulator?.getManifest?.()?.uiModules.find((m) => m.key === reqModuleKey);
       if (reqModule?.type) ctx.extension.type = reqModule.type;
-      // Inject stored field value for custom field modules
-      const cfBaseKey = reqModuleKey.replace(/--(?:view|edit)$/, '');
-      if (cfBaseKey !== reqModuleKey && fieldValues.has(cfBaseKey)) {
-        ctx.extension.fieldValue = fieldValues.get(cfBaseKey);
+      // A sub-module (a custom field's --view / --edit, a macro's --view /
+      // --config) reports its manifest module's key and, for a custom field,
+      // its own entry point; a value an edit frame submitted for the issue
+      // replaces the startup one.
+      if (reqModule && simulator) {
+        const stored = CUSTOM_FIELD_MODULE_TYPES.has(reqModule.type)
+          ? simulator.ui.getFieldValue(reqModule.manifestKey ?? reqModule.key, contextIssueKey(ctx.extension))
+          : undefined;
+        restampSubModuleContext(ctx as ForgeContext, reqModule, simulator.getManifest(), stored);
       }
       // Inject stored config for macro modules. Two key shapes:
       //   - Custom config sub-modules:  "<base>--view" / "<base>--config"
@@ -506,11 +509,17 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
           ? 'macroConfig'
           : 'view';
 
-        // For custom field edit modules, store the submitted value
-        if (submitModuleKey && submitModuleKey.endsWith('--edit')) {
-          const baseKey = submitModuleKey.replace(/--edit$/, '');
+        // A custom field edit entry point's submit is the host storing the
+        // field's value for the issue the frame rendered on: every later
+        // getContext for the field's entry points on that issue reports it.
+        const submitModule = submitModuleKey
+          ? simulator?.getManifest?.()?.uiModules.find((m) => m.key === submitModuleKey)
+          : undefined;
+        if (submitModule && simulator && submitModule.viewMode === 'edit' && CUSTOM_FIELD_MODULE_TYPES.has(submitModule.type)) {
+          const baseKey = submitModule.manifestKey ?? submitModule.key;
           const submittedValue = params?.payload;
-          fieldValues.set(baseKey, submittedValue);
+          const frameCtx = await resolveModuleContext(submitModuleKey, params?.contextOptions);
+          simulator.ui.setFieldValue(baseKey, submittedValue, contextIssueKey(frameCtx?.extension));
           console.log(`[dev-server] Custom field "${baseKey}" updated:`, submittedValue);
           // Broadcast to clients viewing this custom field (view or edit sub-modules, or the parent page)
           for (const client of clients) {

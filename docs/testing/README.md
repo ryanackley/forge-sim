@@ -796,7 +796,7 @@ forge-sim's manifest parser splits custom fields into sub-module keys automatica
 
 - `jira:customFieldType` key `priority-score` → `priority-score--view` and `priority-score--edit`
 
-Each sub-module renders independently with its own ForgeDoc:
+The suffix is an addressing key only. Either sub-module renders with `context.moduleKey === 'priority-score'` and `extension.entryPoint` of `view` or `edit`, plus the `fieldId`, `fieldType` (ARI), `renderContext`, `experience` and `fieldValue` Jira hands the entry point (see [module contexts § Custom Fields](../reference/module-contexts.md#custom-fields)). Each sub-module renders independently with its own ForgeDoc:
 
 ```ts
 it('renders view and edit sub-modules', async () => {
@@ -839,35 +839,29 @@ it('edit view submits the new value', async () => {
 
 #### Full edit → view transition flow
 
-forge-sim doesn't auto-transition between views (that's the host product's job). Instead, you orchestrate it yourself. Capture the submit, then re-render the view with the new value:
+forge-sim doesn't switch frames for you (that's the host product's job), but it does what the host does with the value: an edit entry point's `view.submit(value)` stores it for the issue the frame rendered on, and the next render of either entry point for that issue reports it as `extension.fieldValue`:
 
 ```ts
 it('submit from edit updates the view', async () => {
-  let submittedPayload: any;
-  sim.ui.onSubmit((_key, payload) => {
-    submittedPayload = payload;
-  });
-
-  // 1. Render view — shows current value
-  await sim.ui.render('priority-score--view');
-  expect(sim.ui.getTextContent(sim.ui.getForgeDoc('priority-score--view')!))
-    .toContain('Current value: 42');
-
-  // 2. Render edit and submit
-  await sim.ui.render('priority-score--edit');
+  // 1. Render edit on an issue and save
+  await sim.ui.render('priority-score--edit', { issueKey: 'PROJ-1' });
   const editDoc = sim.ui.getForgeDoc('priority-score--edit')!;
   await sim.ui.interact(
     sim.ui.findByTypeAndText(editDoc, 'Button', 'Save'),
     'onClick',
   );
 
-  // 3. Capture the payload and re-render view with new context
-  expect(submittedPayload).toEqual({ value: 99 });
-  await sim.ui.render('priority-score--view', {
-    context: { fieldValue: submittedPayload.value },
-  });
+  // 2. The submit stored the value, as Jira would
+  expect(sim.ui.getFieldValue('priority-score', 'PROJ-1')).toBe(99);
+
+  // 3. The view entry point for that issue renders it
+  await sim.ui.render('priority-score--view', { issueKey: 'PROJ-1' });
+  expect(sim.ui.getTextContent(sim.ui.getForgeDoc('priority-score--view')!))
+    .toContain('99');
 });
 ```
+
+To start from a known value instead, seed it with `sim.ui.setFieldValue('priority-score', 10, 'PROJ-1')` before the render, or pass it for one render with `context: { fieldValue: 10 }` (an explicit context value wins over the stored one).
 
 #### Close and refresh events
 

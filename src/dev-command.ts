@@ -483,7 +483,7 @@ export interface ModulePageGroup {
   /** Ordered modes; modes[0] loads immediately, the rest are deferred. */
   modes: ModulePageMode[];
   /** Custom-field data type (custom fields only). */
-  fieldType?: string;
+  fieldDataType?: string;
   /** Workflow badge label override (e.g. "Workflow Validator"). */
   badgeLabel?: string;
 }
@@ -501,7 +501,7 @@ export function computeModulePageGroups(modules: DetectedModule[]): ModulePageGr
     baseKey: string,
     surface: ModulePageSurface,
     title: string,
-    extras?: { fieldType?: string; badgeLabel?: string },
+    extras?: { fieldDataType?: string; badgeLabel?: string },
   ): ModulePageGroup => {
     let g = groups.get(baseKey);
     if (!g) {
@@ -524,9 +524,9 @@ export function computeModulePageGroups(modules: DetectedModule[]): ModulePageGr
       const mode = m[2];
       const title = (mod.title || baseKey).replace(/ \((View|Edit)\)$/, '');
       const g = ensure(baseKey, 'customField', title, {
-        fieldType: mod.fieldType,
+        fieldDataType: mod.fieldDataType,
       });
-      if (mod.fieldType && !g.fieldType) g.fieldType = mod.fieldType;
+      if (mod.fieldDataType && !g.fieldDataType) g.fieldDataType = mod.fieldDataType;
       g.modes.push({ mode, label: mode === 'view' ? 'View' : 'Edit' });
       continue;
     }
@@ -596,7 +596,8 @@ export function generateModulePageEntry(
     surface: group.surface,
     modes: group.modes,
     wsPort,
-    fieldType: group.fieldType,
+    // The renderer's prop for the data-type lozenge (ForgeSimModulePage).
+    fieldType: group.fieldDataType,
     badgeLabel: group.badgeLabel,
     warnings,
   };
@@ -865,13 +866,13 @@ export function generateModulePickerHtml(modules: DetectedModule[]): string {
   const regularModules = uiModules.filter((m) => !groupedKeys.has(m.module.key));
 
   // Group custom fields by base key (strip --view/--edit suffix)
-  const cfGroups = new Map<string, { view?: DetectedModule; edit?: DetectedModule; type: string; title: string; fieldType?: string }>();
+  const cfGroups = new Map<string, { view?: DetectedModule; edit?: DetectedModule; type: string; title: string; fieldDataType?: string }>();
   for (const m of customFieldModules) {
     const baseKey = m.module.key.replace(/--(?:view|edit)$/, '');
     if (!cfGroups.has(baseKey)) {
       // Strip " (View)" / " (Edit)" from title for the group label
       const baseTitle = (m.module.title || baseKey).replace(/ \((?:View|Edit)\)$/, '');
-      cfGroups.set(baseKey, { type: m.module.type, title: baseTitle, fieldType: m.module.fieldType });
+      cfGroups.set(baseKey, { type: m.module.type, title: baseTitle, fieldDataType: m.module.fieldDataType });
     }
     const group = cfGroups.get(baseKey)!;
     if (m.module.viewMode === 'view') group.view = m;
@@ -938,8 +939,8 @@ export function generateModulePickerHtml(modules: DetectedModule[]): string {
   // Custom field rows — link to combined view/edit page
   const cfRows = [...cfGroups.entries()].map(([baseKey, group]) => {
     const fieldBadge = `<span style="background:#6554C0;color:#fff;padding:2px 8px;border-radius:3px;font-size:12px">Custom Field</span>`;
-    const typeBadge = group.fieldType
-      ? `<span style="background:#EBECF0;color:#505F79;padding:2px 8px;border-radius:3px;font-size:12px">${group.fieldType}</span>`
+    const typeBadge = group.fieldDataType
+      ? `<span style="background:#EBECF0;color:#505F79;padding:2px 8px;border-radius:3px;font-size:12px">${group.fieldDataType}</span>`
       : '';
     const hasView = !!group.view;
     const hasEdit = !!group.edit;
@@ -1615,12 +1616,12 @@ export async function devCommand(options: DevCommandOptions) {
 
   // 5. Start WebSocket dev server (for RPC: invoke, fetchProduct, etc.)
   console.log(`  🔌 Starting WebSocket bridge on port ${wsPort}...`);
-  // Build context — use full async buildForgeContext if render options were provided
-  // For custom field modules, pass fieldType into context
-  const cfExtra = primaryModule.module.fieldType ? { fieldType: primaryModule.module.fieldType } : undefined;
+  // Build context — use full async buildForgeContext if render options were
+  // provided. Either builder reads the module (a custom field's data type and
+  // experiences, a sub-module's manifest key) off the manifest.
   const moduleContext = renderContext
     ? await buildForgeContext(sim, primaryModule.module.key, primaryModule.module.type, renderContext)
-    : buildDefaultContext(primaryModule.module.key, primaryModule.module.type, sim.productApi.connectedAccount, cfExtra, sim.getManifest());
+    : buildDefaultContext(primaryModule.module.key, primaryModule.module.type, sim.productApi.connectedAccount, undefined, sim.getManifest());
 
   // Backend hot-redeploy on save (forge tunnel parity). The watcher fires
   // for any app-source change; we re-parse the manifest and reload every

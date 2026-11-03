@@ -98,7 +98,7 @@ Every module receives these top-level fields:
 | `accountId`       | `"sim-user-001"`                   | Connected account's real account ID when[auth is set up](../local-development/credentials.md).   |
 | `cloudId`         | `"sim-cloud-001"`                  | Connected account's real cloud ID when auth is set up.                                           |
 | `siteUrl`         | `"https://sim-site.atlassian.net"` | `https://<your-site>` when auth is set up.                                                       |
-| `moduleKey`       | —                                 | The module key being rendered. Always set from the render call; can't be overridden via context. |
+| `moduleKey`       | —                                 | The manifest module's key: a sub-module (`--view` / `--edit` / `--config`) reports the module it was split from. Always set from the render call; can't be overridden via context. |
 | `environmentId`   | `"sim-env"`                        |                                                                                                  |
 | `environmentType` | `"DEVELOPMENT"`                    | Always`DEVELOPMENT` unless overridden.                                                           |
 | `localId`         | `"forge-sim-<timestamp>"`          | Unique per render. Real Forge uses an ARI here; forge-sim uses a plain unique string.            |
@@ -192,8 +192,19 @@ await sim.ui.render('my-gadget', {
 
 **Applies to:** `jira:customField`, `jira:customFieldType`
 
-When no context options are given, forge-sim provides a mock `extension.fieldValue` based on the field's data type (from the manifest), plus `extension.fieldType`:
+A custom field is one manifest module with two entry points. forge-sim addresses them as two sub-modules, `<key>--view` and `<key>--edit`, but the context either one renders with is what Jira hands the entry point ([module reference, "Extension data"](https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-custom-field-type/#extension-data)):
 
+| Key | Default | Notes |
+| --- | --- | --- |
+| `moduleKey` (top level) | `<key>` | The manifest module's key, in both entry points and in the resolver's `context.moduleKey`. The `--view` / `--edit` suffix is a forge-sim addressing key and never reaches the app. |
+| `extension.entryPoint` | `view` or `edit` | Which entry point rendered. |
+| `extension.fieldId` | `customfield_<n>` | Stable per field key: the same on every channel and across restarts. |
+| `extension.fieldType` | `ari:cloud:ecosystem::extension/<app id>/<environmentId>/static/<key>` | The field type's ARI, as in Forge. The data type the manifest declares (`type: number`) is not in the context. |
+| `extension.renderContext`, `extension.experience` | `issue-view` | When the entry point's `experience` list includes it, or lists nothing; otherwise the first experience it lists. |
+| `extension.fieldValue` | a sample of the data type (below) | A value the edit entry point submitted for the issue, when there is one. |
+| `extension.issue`, `extension.project` | hydrated | From `issueKey` / `--issue` / `context: { issueKey }`, as for issue modules; absent otherwise. |
+
+Sample values by data type:
 
 | Field type | Mock value                                               |
 | ---------- | -------------------------------------------------------- |
@@ -206,14 +217,13 @@ When no context options are given, forge-sim provides a mock `extension.fieldVal
 | `object`   | `{ key: 'value' }`                                       |
 | (other)    | `"Sample value"`                                         |
 
-To test with a specific value, pass it explicitly: `sim.ui.render(key, { context: { fieldValue: 87 } })`.
+Every key can be set through `context`, and an explicit value wins: `sim.ui.render('priority-score--view', { issueKey: 'PROJ-1', context: { fieldValue: 87 } })` is a hydrated issue with that value.
 
-**Sub-module keys.** Custom fields split on parse into `--view` and `--edit` sub-modules so the two render targets are addressable independently:
+**Submitted values.** The edit entry point's `view.submit(value)` is the host storing the field's value for the issue the frame rendered on: the next render of either entry point for that issue reports it as `fieldValue`, headless, over MCP and under `forge-sim dev` alike. It is one store, `sim.ui.getFieldValue(key, issueKey?)` / `sim.ui.setFieldValue(key, value, issueKey?)` ([API](api.md#simui--ui-rendering)); `sim.ui.onSubmit()` still observes the submit, tagged with the sub-module key. Values are not persisted across restarts.
 
-- `priority-score--view` — the cell renderer (read-only)
-- `priority-score--edit` — the inline editor (with submit handler)
+**Read-only fields.** A `readOnly: true` field is not editable by users in Jira, through the UI or the Edit issue API, so an `edit` resource on one is ignored with a parse warning and no `--edit` sub-module exists.
 
-Both render with the same field context; the `--edit` sub-module's `view.submit(payload)` is captured by `sim.ui.onSubmit()` in tests rather than dispatched to the host product (see [testing § Custom field subviews](../testing/README.md#custom-field-subviews)).
+Not modelled: the `contextConfig` entry point, the bulk-edit `issues` / `projects` arrays, the transition and portal keys, and `edit.validation.expression` (see `deferred-issues.md`).
 
 ---
 

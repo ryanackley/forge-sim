@@ -676,7 +676,7 @@ server.tool(
   'forge_ui_render',
   'Render a UI module by its manifest key. Loads the module bundle, builds the Forge context (with optional issue/content/space hydration), runs ForgeReconciler.render, and returns the resulting ForgeDoc. Use this when a module has no resolver to invoke (macros, custom field views) or when you want to inspect a module under a specific context. For inline-config macros, also returns the MacroConfig tree if the bundle calls ForgeReconciler.addConfig. NOTE: only the INITIAL reconcile is awaited — if the module uses `useEffect` + `invoke()` to fetch data after mount, the response will show the loading state (e.g. `<Text>Loading...</Text>`). Follow up with `forge_ui_wait_for` to settle the async chain before inspecting or interacting.',
   {
-    moduleKey: z.string().describe('UI module key from the manifest (e.g. "issue-panel", "pet-card"). For sub-module shapes use suffixes: "<key>--view", "<key>--edit", "<key>--config".'),
+    moduleKey: z.string().describe('UI module key from the manifest (e.g. "issue-panel", "pet-card"). A custom field\'s entry points and a macro\'s config are addressed as "<key>--view", "<key>--edit", "<key>--config"; the rendered context still reports the manifest key as moduleKey, with the entry point in extension.entryPoint.'),
     issueKey: z.string().optional().describe('Jira issue key to hydrate context (e.g. "PROJ-1") — also sets project from prefix.'),
     projectKey: z.string().optional().describe('Jira project key to hydrate context (e.g. "PROJ").'),
     contentId: z.string().optional().describe('Confluence content ID to hydrate context.'),

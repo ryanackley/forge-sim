@@ -30,7 +30,8 @@ import {
   consumeMissingResolverError,
   setStubCurrentScript,
 } from './bridge.js';
-import { buildForgeContext, type ForgeContext, type RenderContextOptions } from '../context.js';
+import { buildForgeContext, contextIssueKey, type ForgeContext, type RenderContextOptions } from '../context.js';
+import { contextModuleKey, CUSTOM_FIELD_MODULE_TYPES } from '../manifest.js';
 import {
   findByType,
   findFirstByType,
@@ -238,6 +239,13 @@ export class SimulatorUI {
   /** Built Forge context per module (what useProductContext returns) */
   private moduleContexts = new Map<string, ForgeContext>();
 
+  /**
+   * Custom field values a `view.submit()` stored, per field and issue — what
+   * the host holds after an edit. buildForgeContext reads them back as
+   * `extension.fieldValue` (src/context.ts); see setFieldValue().
+   */
+  private fieldValues = new Map<string, unknown>();
+
   /** Cached resource file paths (so we don't re-resolve on refresh) */
   private resolvedResources = new Map<string, string>();
   /** Modules whose resolved resource is a manual-packaged (prebuilt) bundle. */
@@ -306,6 +314,7 @@ export class SimulatorUI {
       // Listen for view.submit()/close()/refresh() from app code
       this.viewEventUnbind = onViewEvent((event, payload) => {
         const moduleKey = this.getActiveModule() ?? '(unknown)';
+        if (event === 'submit') this.recordFieldSubmit(moduleKey, payload);
         const listeners = this.viewEventListeners.get(event);
         if (listeners) {
           for (const fn of listeners) {
@@ -383,6 +392,39 @@ export class SimulatorUI {
     }
     // Return current bridge context
     return getForgeContext();
+  }
+
+  /**
+   * The value a custom field holds for an issue, as the host holds it after
+   * an edit entry point's `view.submit(value)`. The next render of either
+   * entry point for that issue reports it as `extension.fieldValue` (an
+   * explicit `context: { fieldValue }` still wins). `fieldKey` is the
+   * manifest module key; a `--view` / `--edit` key is accepted too. Without
+   * an `issueKey` the value belongs to renders that name no issue.
+   */
+  setFieldValue(fieldKey: string, value: unknown, issueKey?: string): void {
+    this.fieldValues.set(this.fieldValueSlot(fieldKey, issueKey), value);
+  }
+
+  /** The value setFieldValue() or a `view.submit()` stored for the field and issue, if any. */
+  getFieldValue(fieldKey: string, issueKey?: string): unknown {
+    return this.fieldValues.get(this.fieldValueSlot(fieldKey, issueKey));
+  }
+
+  private fieldValueSlot(fieldKey: string, issueKey?: string): string {
+    return `${contextModuleKey(this.sim.getManifest(), fieldKey)}\u0000${issueKey ?? ''}`;
+  }
+
+  /**
+   * A custom field edit entry point's `view.submit(value)` is the host
+   * storing the field's value: it lands in the store for the issue the
+   * frame rendered on. Other submits (macro config, modals) are not values.
+   */
+  private recordFieldSubmit(moduleKey: string, payload: unknown): void {
+    const mod = this.sim.getManifest()?.uiModules.find((m) => m.key === moduleKey);
+    if (!mod || mod.viewMode !== 'edit' || !CUSTOM_FIELD_MODULE_TYPES.has(mod.type)) return;
+    const extension = this.moduleContexts.get(moduleKey)?.extension as Record<string, any> | undefined;
+    this.setFieldValue(mod.manifestKey ?? mod.key, payload, contextIssueKey(extension));
   }
 
   /** Wait for the next render (reconcile) from any module. Returns the new ForgeDoc. */
@@ -1555,6 +1597,7 @@ export class SimulatorUI {
     this.macroConfigs.clear();
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
+    this.fieldValues.clear();
     // Clear the moduleKey→resourcePath cache. Without this, a reset+redeploy
     // sequence that changes a resource path (e.g. renaming foo.jsx → foo.tsx
     // in the manifest) keeps serving the stale path. Tracked as N1.
@@ -1579,6 +1622,7 @@ export class SimulatorUI {
     this.macroConfigs.clear();
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
+    this.fieldValues.clear();
     this.resolvedResources.clear();
     this.prebuiltResources.clear();
     this.prebuiltScriptPaths.clear();
