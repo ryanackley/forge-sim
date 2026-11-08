@@ -17,7 +17,12 @@
  *   - jira:globalPage → { type }
  *   - macro → { type, content: { id }, space: { key } }
  *   - jira:customFieldType → { type, entryPoint, fieldId, fieldType, fieldValue,
- *     renderContext, experience, issue?, project? } (applyCustomFieldDefaults)
+ *     renderContext, experience, issue?, project? }
+ *
+ * Which placement a module type renders on and what its frames are handed
+ * come from the module-type registry (src/module-types/,
+ * docs/reference/module-types.md); this file owns the hydrators and the
+ * merge order.
  *
  * `moduleKey` is the key the manifest gives the module. A sub-module the
  * parser splits out of one manifest module (`--view` / `--edit` / `--config`)
@@ -28,12 +33,20 @@
 import type { ForgeSimulator } from './simulator.js';
 import {
   runtimePermissions,
-  appUuid,
-  CUSTOM_FIELD_MODULE_TYPES,
   type ManifestUIModule,
   type ParsedManifest,
   type RuntimePermissions,
 } from './manifest.js';
+import {
+  moduleTypeDescriptor,
+  placementOf,
+  describeFrame,
+  contextFlagForPlacement,
+  type EntryPointName,
+} from './module-types/index.js';
+// The custom field helpers kept their import path when they moved into the
+// registry (src/module-types/descriptors/custom-field.ts).
+export { customFieldId, customFieldTypeAri, contextIssueKey } from './module-types/index.js';
 
 // ── Types ───────────────────────────────────────────────────────────────
 
@@ -187,7 +200,7 @@ export interface RenderContextOptions {
    * One-shot macro config injection. For `macro` modules only — surfaced
    * to the component via `useConfig()` as if a previous
    * `renderInlineConfig().save(values)` had set it. This is a per-render
-   * override; it doesn't persist into the simulator's saved macroConfigs
+   * override; it doesn't persist into the simulator's saved config
    * map. The MCP `forge_ui_render` tool has accepted this field since it
    * shipped — this in-process equivalent closes the API drift (F3 from
    * run #8). For sticky values across renders, use `sim.ui.setMacroConfig`.
@@ -195,42 +208,11 @@ export interface RenderContextOptions {
   macroConfig?: Record<string, unknown>;
 }
 
-// ── Module type → extension field mapping ───────────────────────────────
-
-const JIRA_ISSUE_MODULES = new Set([
-  'jira:issuePanel', 'jira:issueActivity', 'jira:issueContext',
-  'jira:issueGlance', 'jira:issueAction',
-]);
-
-const CONFLUENCE_CONTENT_MODULES = new Set([
-  'confluence:contentAction', 'confluence:contentBylineItem',
-  'confluence:contextMenu', 'macro',
-]);
-
-const JIRA_PROJECT_MODULES = new Set([
-  'jira:projectPage',
-  'jira:projectSettingsPage',
-]);
-
-const CONFLUENCE_SPACE_MODULES = new Set([
-  'confluence:spaceSettings',
-  'confluence:spaceSidebar',
-  'confluence:spacePage',
-]);
-
-const CONFLUENCE_GLOBAL_MODULES = new Set([
-  'confluence:globalSettings',
-  'confluence:homepageFeed',
-]);
-
-const CUSTOM_FIELD_TYPES = CUSTOM_FIELD_MODULE_TYPES;
-
-/** Module types that render on an issue: `context: { issueKey }` hydrates them like the shortcut. */
-const ISSUE_PLACED_MODULES = new Set([...JIRA_ISSUE_MODULES, ...CUSTOM_FIELD_TYPES]);
-
-const MACRO_TYPES = new Set([
-  'macro',
-]);
+// ── Module-type rules ───────────────────────────────────────────────────
+//
+// Placement, frame keys and host state per module type live in the registry
+// (src/module-types/, docs/reference/module-types.md). The three helpers
+// below are its only entry into this file.
 
 /**
  * Which context-hydration CLI flag (if any) a module type benefits from.
@@ -242,108 +224,77 @@ const MACRO_TYPES = new Set([
 export function contextFlagForModuleType(
   moduleType: string,
 ): '--issue' | '--project' | '--content' | '--space' | null {
-  if (ISSUE_PLACED_MODULES.has(moduleType)) return '--issue';
-  if (JIRA_PROJECT_MODULES.has(moduleType)) return '--project';
-  if (CONFLUENCE_CONTENT_MODULES.has(moduleType)) return '--content';
-  if (CONFLUENCE_SPACE_MODULES.has(moduleType)) return '--space';
-  return null;
-}
-
-/** Provide a sensible default field value based on the field's data type */
-function getDefaultFieldValue(fieldType?: string): any {
-  switch (fieldType) {
-    case 'number': return 42;
-    case 'string': return 'Sample value';
-    case 'user': return { accountId: 'sim-user-001', displayName: 'Sim User' };
-    case 'group': return { groupId: 'sim-group-001', name: 'Sim Group' };
-    case 'date': return new Date().toISOString().split('T')[0]; // YYYY-MM-DD
-    case 'datetime': return new Date().toISOString();
-    case 'object': return { key: 'value' };
-    default: return 'Sample value';
-  }
-}
-
-// ── Custom field placement ──────────────────────────────────────────────
-//
-// What Jira describes to a custom field's view / edit entry point, per the
-// module reference (developer.atlassian.com/platform/forge/manifest-reference/
-// modules/jira-custom-field-type/ § Extension data): `entryPoint`, `fieldId`
-// (`customfield_<n>`), `fieldType` (the field type's ARI), `fieldValue`,
-// `renderContext` and `experience`, beside the issue and project. The data
-// type the manifest declares is not among them.
-
-/** `customfield_<n>` for a field: the same on every channel and across restarts. */
-export function customFieldId(manifestKey: string): string {
-  // FNV-1a over the key, folded to five digits so it reads like Jira's ids.
-  let h = 0x811c9dc5;
-  for (let i = 0; i < manifestKey.length; i++) {
-    h ^= manifestKey.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return `customfield_${10000 + (h % 90000)}`;
-}
-
-/** The field type's ARI, what `extension.fieldType` carries in Forge. */
-export function customFieldTypeAri(appId: string, environmentId: string, manifestKey: string): string {
-  return `ari:cloud:ecosystem::extension/${appId}/${environmentId}/static/${manifestKey}`;
-}
-
-/** The issue a placement names, if any (`extension.issue.key`, else the loose `issueKey`). */
-export function contextIssueKey(extension: Record<string, any> | null | undefined): string | undefined {
-  const key = extension?.issue?.key ?? extension?.issueKey;
-  return typeof key === 'string' && key.length > 0 ? key : undefined;
+  return contextFlagForPlacement(placementOf(moduleType));
 }
 
 /**
- * Fill the custom field keys an entry point is handed, for the keys the
- * caller has not set. The sim renders in one place, the issue view, so
- * `renderContext` and `experience` are `issue-view` when the entry point
- * lists it (or lists nothing), otherwise the first experience it lists.
- * `fieldValue` is the caller's, else the value a `view.submit()` stored for
- * this issue (`storedValue`), else a sample of the field's data type.
+ * Module-type defaults for the keys still unset: what the type's `describe`
+ * says the platform hands this frame. `stored` reads the host-state value
+ * for the frame's scope (a submitted field value, a saved macro config), when
+ * a store is at hand. Keys the caller set win.
  */
-function applyCustomFieldDefaults(
+function applyFrameDefaults(
   extension: Record<string, any>,
-  mod: ManifestUIModule | undefined,
-  manifestKey: string,
+  moduleType: string,
+  module: ManifestUIModule | undefined,
+  moduleKey: string,
   manifest: ParsedManifest | null | undefined,
   environmentId: string,
-  storedValue?: unknown,
+  stored?: (scope: string) => unknown,
 ): void {
-  extension.entryPoint ??= mod?.viewMode === 'edit' ? 'edit' : 'view';
-  extension.fieldId ??= customFieldId(manifestKey);
-  extension.fieldType ??= customFieldTypeAri(appUuid(manifest), environmentId, manifestKey);
-  const experiences = mod?.experience ?? [];
-  const placement = experiences.length === 0 || experiences.includes('issue-view') ? 'issue-view' : experiences[0];
-  extension.renderContext ??= placement;
-  extension.experience ??= placement;
-  if (extension.fieldValue === undefined) {
-    extension.fieldValue = storedValue !== undefined ? storedValue : getDefaultFieldValue(mod?.fieldDataType);
+  const descriptor = moduleTypeDescriptor(moduleType);
+  if (!descriptor?.describe) return;
+  const spec = descriptor.hostState;
+  const storedValue = spec && stored ? stored(spec.scope(extension)) : undefined;
+  const keys = describeFrame(moduleType, { module, moduleKey, manifest, environmentId, extension, stored: storedValue });
+  for (const [key, value] of Object.entries(keys)) {
+    if (extension[key] === undefined) extension[key] = value;
   }
 }
 
 /**
- * Re-describe a built context for a sibling sub-module: `moduleKey` becomes
- * the manifest module's key and, for a custom field, the placement keys
- * describe this entry point. The hydrated issue and the rest of the
- * extension carry over; a `storedValue` (a submitted field value) replaces
- * `fieldValue`. `forge-sim dev` uses this when a frame asks for a module the
- * startup context was not built for.
+ * Re-describe a built context for another frame. `moduleKey` becomes the
+ * frame's manifest module key. For a frame of the module the context was
+ * built for (`builtFor`, the context's own key by default), only the keys
+ * that differ between the module's entry points are replaced (a custom
+ * field's `entryPoint`, `renderContext`, `experience`) and the rest kept;
+ * for a frame of another module every key its `describe` owns is replaced,
+ * so the first module's field id or value never reaches the second. A
+ * `storedValue` replaces the frame's host-state key either way.
+ * `forge-sim dev` uses this when a frame asks for a module the startup
+ * context was not built for.
  */
 export function restampSubModuleContext(
   ctx: ForgeContext,
   mod: ManifestUIModule,
   manifest: ParsedManifest | null | undefined,
   storedValue?: unknown,
+  builtFor: string = ctx.moduleKey,
 ): void {
-  ctx.moduleKey = mod.manifestKey ?? mod.key;
-  if (!CUSTOM_FIELD_TYPES.has(mod.type)) return;
+  const manifestKey = mod.manifestKey ?? mod.key;
+  ctx.moduleKey = manifestKey;
+  const descriptor = moduleTypeDescriptor(mod.type);
+  if (!descriptor?.describe) return;
   const extension = ctx.extension as Record<string, any>;
-  delete extension.entryPoint;
-  delete extension.renderContext;
-  delete extension.experience;
-  if (storedValue !== undefined) extension.fieldValue = storedValue;
-  applyCustomFieldDefaults(extension, mod, ctx.moduleKey, manifest, ctx.environmentId, storedValue);
+  const describe = (frame: ManifestUIModule | undefined, entryPoint?: EntryPointName) =>
+    describeFrame(mod.type, { module: frame, moduleKey: manifestKey, entryPoint, manifest, environmentId: ctx.environmentId, extension, stored: storedValue });
+  const fresh = describe(mod);
+  const replace = new Set<string>();
+  if (builtFor === manifestKey) {
+    const siblings = manifest?.uiModules.filter((m) => m !== mod && (m.manifestKey ?? m.key) === manifestKey) ?? [];
+    for (const sibling of siblings) {
+      const other = describe(sibling);
+      for (const key of Object.keys(fresh)) {
+        if (JSON.stringify(other[key]) !== JSON.stringify(fresh[key])) replace.add(key);
+      }
+    }
+    if (storedValue !== undefined && descriptor.hostState) replace.add(descriptor.hostState.key);
+  } else {
+    for (const key of Object.keys(fresh)) replace.add(key);
+  }
+  for (const key of Object.keys(fresh)) {
+    if (replace.has(key) || extension[key] === undefined) extension[key] = fresh[key];
+  }
 }
 
 // ── Context Builder ─────────────────────────────────────────────────────
@@ -453,6 +404,7 @@ export async function buildForgeContext(
   //    (it lives in extensionFields after partitioning — it's not canonical).
   //    Without either, module types that always have a placement get a
   //    default one. No branch returns early: steps 3 and 4 apply to all.
+  const placementKind = placementOf(moduleType);
   let placement: Record<string, any> | null = null;
   if (options.issueKey) {
     placement = await hydrateJiraIssueContext(sim, moduleType, options.issueKey);
@@ -460,28 +412,26 @@ export async function buildForgeContext(
     placement = await hydrateConfluenceContentContext(sim, moduleType, options.contentId, options.spaceKey);
   } else if (options.projectKey) {
     placement = await hydrateJiraProjectContext(sim, moduleType, options.projectKey);
-  } else if (typeof extensionFields.issueKey === 'string' && ISSUE_PLACED_MODULES.has(moduleType)) {
+  } else if (typeof extensionFields.issueKey === 'string' && placementKind === 'issue') {
     try {
       placement = await hydrateJiraIssueContext(sim, moduleType, extensionFields.issueKey);
     } catch {
       // Fall through to the plain merge if the lookup itself throws.
     }
   } else if (!options.context) {
-    if (JIRA_PROJECT_MODULES.has(moduleType)) {
+    if (placementKind === 'project') {
       placement = {
         type: moduleType,
         project: { key: 'SIM', id: '10001', type: 'software' },
         projectKey: 'SIM',
         projectId: '10001',
       };
-    } else if (CONFLUENCE_SPACE_MODULES.has(moduleType)) {
+    } else if (placementKind === 'space') {
       placement = {
         type: moduleType,
         space: { key: options.spaceKey ?? 'SIM', id: '65536' },
         spaceKey: options.spaceKey ?? 'SIM',
       };
-    } else if (CONFLUENCE_GLOBAL_MODULES.has(moduleType)) {
-      placement = { type: moduleType };
     }
   }
   base.extension = placement ?? { type: moduleType };
@@ -495,18 +445,14 @@ export async function buildForgeContext(
   }
   Object.assign(base, canonical);
 
-  // 4. Module-type defaults, for keys still unset. A custom field gets what
-  //    Jira tells an entry point about the field; its value is a submitted
-  //    one when an edit entry point stored one for this issue. A macro gets
-  //    an empty config so useConfig() resolves (real Forge returns the saved
-  //    config; the dev server and sim.ui.setMacroConfig replace this).
-  if (CUSTOM_FIELD_TYPES.has(moduleType)) {
-    const stored = sim.ui?.getFieldValue?.(base.moduleKey, contextIssueKey(base.extension));
-    applyCustomFieldDefaults(base.extension, uiModule, base.moduleKey, manifest, base.environmentId, stored);
-  }
-  if (MACRO_TYPES.has(moduleType) && base.extension.config === undefined) {
-    base.extension.config = {};
-  }
+  // 4. Module-type defaults, for keys still unset: what the registry says
+  //    the platform hands this frame (a custom field's placement keys and
+  //    value, a macro's config), with the value a frame submitted for this
+  //    scope when the UI host stored one.
+  applyFrameDefaults(
+    base.extension, moduleType, uiModule, base.moduleKey, manifest, base.environmentId,
+    (scope) => sim.ui?.getHostState?.(base.moduleKey, scope),
+  );
 
   return base;
 }
@@ -711,14 +657,10 @@ export function buildDefaultContext(
   }
 
   // Module-type defaults for the keys the caller left unset, as
-  // buildForgeContext fills them: a custom field's placement keys and a
-  // sample value, a macro's empty config (the dev server replaces it with
-  // stored values when serving getContext).
-  if (moduleType && CUSTOM_FIELD_TYPES.has(moduleType)) {
-    applyCustomFieldDefaults(extension, uiModule, reportedModuleKey, manifest, environmentId);
-  }
-  if (moduleType && MACRO_TYPES.has(moduleType) && extension.config === undefined) {
-    extension.config = {};
+  // buildForgeContext fills them, with no store to read submitted values
+  // from (the dev server restamps those in when serving getContext).
+  if (moduleType) {
+    applyFrameDefaults(extension, moduleType, uiModule, reportedModuleKey, manifest, environmentId);
   }
 
   return {

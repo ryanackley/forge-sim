@@ -213,7 +213,7 @@ describe('workflow module picker', () => {
     const html = generateModulePickerHtml(modules);
     expect(html).toContain('my-cond');
     expect(html).toContain('Workflow Condition');
-    expect(html).toContain('Create / Edit');
+    expect(html).toContain('create + edit');
     // Should NOT show individual sub-modules
     expect(html).not.toContain('my-cond--create');
     expect(html).not.toContain('my-cond--edit');
@@ -245,9 +245,10 @@ describe('workflow combined page group', () => {
     expect(groups).toHaveLength(1);
     const g = groups[0];
     expect(g.baseKey).toBe('my-cond');
-    expect(g.surface).toBe('workflow');
+    expect(g.badge).toBe('Workflow Condition');
     expect(g.title).toBe('My Condition');
-    expect(g.badgeLabel).toBe('Workflow Condition');
+    // No workflow frame writes host state, so the page has no Save.
+    expect(g.submitMode).toBeNull();
     expect(g.modes.map((m) => m.mode)).toEqual(['create', 'edit', 'view']);
     expect(g.modes.map((m) => m.label)).toEqual(['Create', 'Edit', 'View']);
   });
@@ -266,7 +267,7 @@ describe('workflow combined page group', () => {
       wfModule('jira:workflowPostFunction', 'my-fn--create', 'My Post Function (Create)'),
       wfModule('jira:workflowPostFunction', 'my-fn--edit', 'My Post Function (Edit)'),
     ]);
-    expect(groups[0].badgeLabel).toBe('Workflow PostFunction');
+    expect(groups[0].badge).toBe('Workflow PostFunction');
     expect(groups[0].modes.map((m) => m.mode)).toEqual(['create', 'edit']);
   });
 
@@ -292,7 +293,8 @@ describe('workflow combined page group', () => {
     // bundle landed before mounting.
     expect(entry).toContain('window.__forgeSimBridge');
     expect(entry).toContain('"baseKey":"my-cond"');
-    expect(entry).toContain('"surface":"workflow"');
+    expect(entry).toContain('"badge":"Workflow Condition"');
+    expect(entry).toContain('"submitMode":null');
     expect(entry).toContain('Workflow Condition');
     // The parent realm never runs the dev app.
     expect(entry).not.toContain('ForgeSimShell');

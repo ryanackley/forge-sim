@@ -19,8 +19,10 @@ import { watch } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import type { ForgeDoc } from './ui/bridge.js';
 import { normalizeBridgeHeaders } from './ui/bridge.js';
-import { themeState, contextIssueKey, restampSubModuleContext, type ForgeColorMode, type ForgeContext } from './context.js';
-import { CUSTOM_FIELD_MODULE_TYPES } from './manifest.js';
+import { themeState, restampSubModuleContext, type ForgeColorMode, type ForgeContext } from './context.js';
+// What a frame's submit persists and which module a frame belongs to come
+// from the module-type registry (docs/reference/module-types.md).
+import { contextModuleKey, hostStateOf } from './module-types/index.js';
 import {
   getSeededUsers,
   getSeededUserByAccountId,
@@ -237,10 +239,6 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
   let lastRawDoc: ForgeDoc | null = null;
   let watcher: ReturnType<typeof watch> | null = null;
 
-  // ── Macro config store (persists across view/config tab switches) ─────
-  // Keyed by macro base key; value is the saved config object.
-  const macroConfigs = new Map<string, Record<string, any>>();
-
   // ── Realtime event push (backend → browser over WS) ────────────────
   if (simulator?.realtime) {
     simulator.realtime.onPublish((event) => {
@@ -400,25 +398,16 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       // dev-mode context and stays.
       const reqModule = simulator?.getManifest?.()?.uiModules.find((m) => m.key === reqModuleKey);
       if (reqModule?.type) ctx.extension.type = reqModule.type;
-      // A sub-module (a custom field's --view / --edit, a macro's --view /
-      // --config) reports its manifest module's key and, for a custom field,
-      // its own entry point; a value an edit frame submitted for the issue
-      // replaces the startup one.
+      // A frame of a split module (a custom field's --view / --edit, a
+      // macro's --view / --config) reports its manifest module's key and the
+      // keys its entry point is handed; a value a frame submitted (a field
+      // value, a macro config) replaces the startup one.
       if (reqModule && simulator) {
-        const stored = CUSTOM_FIELD_MODULE_TYPES.has(reqModule.type)
-          ? simulator.ui.getFieldValue(reqModule.manifestKey ?? reqModule.key, contextIssueKey(ctx.extension))
+        const spec = hostStateOf(reqModule.type);
+        const stored = spec
+          ? simulator.ui.getHostState(reqModule.manifestKey ?? reqModule.key, spec.scope(ctx.extension))
           : undefined;
-        restampSubModuleContext(ctx as ForgeContext, reqModule, simulator.getManifest(), stored);
-      }
-      // Inject stored config for macro modules. Two key shapes:
-      //   - Custom config sub-modules:  "<base>--view" / "<base>--config"
-      //     → strip the suffix to find the base key
-      //   - Inline config:              flat "<key>" with stored config
-      const macroBaseKey = reqModuleKey.replace(/--(?:view|config)$/, '');
-      if (macroConfigs.has(macroBaseKey)) {
-        ctx.extension.config = macroConfigs.get(macroBaseKey);
-      } else if (macroConfigs.has(reqModuleKey)) {
-        ctx.extension.config = macroConfigs.get(reqModuleKey);
+        restampSubModuleContext(ctx as ForgeContext, reqModule, simulator.getManifest(), stored, context.moduleKey);
       }
       return ctx;
     }
@@ -509,77 +498,44 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
           ? 'macroConfig'
           : 'view';
 
-        // A custom field edit entry point's submit is the host storing the
-        // field's value for the issue the frame rendered on: every later
-        // getContext for the field's entry points on that issue reports it.
+        // A frame whose entry point writes host state (a custom field's edit
+        // frame, a macro's config frame) submits the value the host stores:
+        // every later getContext for the module reports it. Other submits
+        // stay events. The inline macro config form has no frame of its own:
+        // the bridge tags its submit, and the flat module is its own config
+        // entry point. docs/reference/module-types.md § Host state
         const submitModule = submitModuleKey
           ? simulator?.getManifest?.()?.uiModules.find((m) => m.key === submitModuleKey)
           : undefined;
-        if (submitModule && simulator && submitModule.viewMode === 'edit' && CUSTOM_FIELD_MODULE_TYPES.has(submitModule.type)) {
-          const baseKey = submitModule.manifestKey ?? submitModule.key;
-          const submittedValue = params?.payload;
-          const frameCtx = await resolveModuleContext(submitModuleKey, params?.contextOptions);
-          simulator.ui.setFieldValue(baseKey, submittedValue, contextIssueKey(frameCtx?.extension));
-          console.log(`[dev-server] Custom field "${baseKey}" updated:`, submittedValue);
-          // Broadcast to clients viewing this custom field (view or edit sub-modules, or the parent page)
+        let update: { manifestKey: string; key: string; value: unknown } | undefined;
+        if (submitModule && simulator) {
+          const spec = hostStateOf(submitModule.type);
+          const manifestKey = submitModule.manifestKey ?? submitModule.key;
+          if (spec && submitModule.viewMode === spec.writtenBy) {
+            const frameCtx = await resolveModuleContext(submitModuleKey, params?.contextOptions);
+            const value = spec.fromSubmit(params?.payload);
+            simulator.ui.setHostState(manifestKey, spec.scope(frameCtx?.extension ?? {}), value);
+            update = { manifestKey, key: spec.key, value };
+          } else if (spec && submitTree === 'macroConfig' && submitModule.inlineMacroConfig === true) {
+            const value = params?.payload && typeof params.payload === 'object' ? params.payload : {};
+            simulator.ui.setHostState(manifestKey, spec.scope({}), value);
+            update = { manifestKey, key: spec.key, value };
+          }
+        }
+        if (update) {
+          console.log(`[dev-server] "${update.manifestKey}" ${update.key} updated:`, update.value);
+          // Tell the pages showing this module (its frames and the parent
+          // page, which has no module key) so the view reloads with it.
+          const manifest = simulator?.getManifest?.();
           for (const client of clients) {
             if (client.readyState !== WebSocket.OPEN) continue;
             const clientKey = clientModuleKeys.get(client);
-            // Send to clients viewing this field's view/edit or unidentified clients (parent pages)
-            if (!clientKey || clientKey.startsWith(baseKey)) {
+            if (!clientKey || contextModuleKey(manifest, clientKey) === update.manifestKey) {
               client.send(JSON.stringify({
-                type: 'fieldValueUpdate',
-                fieldKey: baseKey,
-                value: submittedValue,
-              }));
-            }
-          }
-        }
-
-        // Decide whether this is a macro config save:
-        //   1. Custom-config sub-module → key ends in --config
-        //   2. Inline config → flat key + bridge tagged it as 'macroConfig'
-        let macroBaseKey: string | undefined;
-        if (submitModuleKey && submitModuleKey.endsWith('--config')) {
-          macroBaseKey = submitModuleKey.replace(/--config$/, '');
-        } else if (submitModuleKey && submitTree === 'macroConfig' && simulator) {
-          // Look up the manifest to confirm it's an inline-config macro
-          const manifest = simulator.getManifest?.();
-          const mod = manifest?.uiModules.find((m: any) => m.key === submitModuleKey);
-          if (mod && mod.type === 'macro' && mod.inlineMacroConfig === true) {
-            macroBaseKey = submitModuleKey;
-          }
-        }
-
-        if (macroBaseKey) {
-          // Two macro-config submit shapes, per the Forge macro config API:
-          //   1. Custom-config sub-module: the app calls
-          //      view.submit({ config: {...}, body?, keepEditing? }). The macro
-          //      config VALUE is payload.config — the top-level `config` key is
-          //      the documented wrapper. Storing the whole payload double-nests
-          //      it, so useConfig() / context.extension.config reads back
-          //      { config: {...} } instead of the fields. Unwrap it.
-          //   2. Inline config (our platform Save button): submits the harvested
-          //      flat field-value map directly — no wrapper to unwrap.
-          const rawPayload = (params?.payload && typeof params.payload === 'object')
-            ? (params.payload as Record<string, any>)
-            : {};
-          const isCustomConfigSubmodule = !!submitModuleKey?.endsWith('--config');
-          const submittedConfig = isCustomConfigSubmodule
-            ? (rawPayload.config && typeof rawPayload.config === 'object' ? rawPayload.config : {})
-            : rawPayload;
-          macroConfigs.set(macroBaseKey, submittedConfig);
-          console.log(`[dev-server] Macro "${macroBaseKey}" config updated:`, submittedConfig);
-          // Broadcast to clients viewing this macro (view/config sub-modules,
-          // the parent page, or the inline-config iframe itself)
-          for (const client of clients) {
-            if (client.readyState !== WebSocket.OPEN) continue;
-            const clientKey = clientModuleKeys.get(client);
-            if (!clientKey || clientKey.startsWith(macroBaseKey)) {
-              client.send(JSON.stringify({
-                type: 'macroConfigUpdate',
-                macroKey: macroBaseKey,
-                config: submittedConfig,
+                type: 'hostStateUpdate',
+                moduleKey: update.manifestKey,
+                key: update.key,
+                value: update.value,
               }));
             }
           }

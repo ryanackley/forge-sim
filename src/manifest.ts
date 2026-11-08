@@ -3,6 +3,11 @@
  *
  * Reads manifest.yml and extracts module definitions, function mappings,
  * consumer/queue relationships, and scheduled triggers.
+ *
+ * A module type with a main resource or nested entry points (custom fields,
+ * macros, workflow rules) is split into frames by the module-type registry
+ * (src/module-types/, docs/reference/module-types.md); this file registers
+ * the functions such a module names and parses everything else.
  */
 
 import { parse as parseYaml } from 'yaml';
@@ -17,6 +22,7 @@ import type {
   ManifestEntityDef,
   ManifestEntityIndex,
 } from './types.js';
+import { moduleTypeDescriptor, splitsFrames, splitModule, type EntryPointName } from './module-types/index.js';
 
 export interface ManifestWarning {
   level: 'error' | 'warning' | 'info';
@@ -114,24 +120,8 @@ export function runtimePermissions(manifest: ParsedManifest | null | undefined):
 /** The module types whose `view` / `edit` entry points become `--view` / `--edit` sub-modules. */
 export const CUSTOM_FIELD_MODULE_TYPES: ReadonlySet<string> = new Set(['jira:customField', 'jira:customFieldType']);
 
-/**
- * The key `context.moduleKey` reports for an addressing key: the manifest
- * module's key when `key` names a sub-module the parser split out of it,
- * the key itself otherwise.
- */
-export function contextModuleKey(manifest: ParsedManifest | null | undefined, key: string): string {
-  const mod = manifest?.uiModules.find((m) => m.key === key);
-  return mod?.manifestKey ?? key;
-}
-
-/**
- * `app.id` is `ari:cloud:ecosystem::app/<uuid>`; the bare uuid is what every
- * ARI the platform derives from the app starts from. Sim fallback without one.
- */
-export function appUuid(manifest: ParsedManifest | null | undefined): string {
-  const ari = (manifest?.raw.app as { id?: string } | undefined)?.id;
-  return ari?.split('/').pop() || 'sim-app';
-}
+// The key a frame reports and the app's uuid: src/module-types/keys.ts.
+export { contextModuleKey, appUuid } from './module-types/keys.js';
 
 export interface ManifestAction {
   key: string;
@@ -261,7 +251,7 @@ export interface ManifestUIModule {
   experience?: string[];
   // ── Custom Field Properties ──
   /** For jira:customField / jira:customFieldType / macro sub-modules */
-  viewMode?: 'view' | 'edit' | 'create' | 'config';
+  viewMode?: EntryPointName;
   /**
    * The field's data type as declared (`type:` — number, string, user, ...).
    * Sim-internal: it picks the default `fieldValue` and the dev page badge.
@@ -618,14 +608,52 @@ export function parseManifestContent(content: string): ParsedManifest {
     'trigger', 'webtrigger', 'preUninstall', 'remote', 'sql', 'objectStore',
   ]);
 
-  // Module types with nested resource patterns (view.resource / edit.resource)
-  const CUSTOM_FIELD_TYPES = CUSTOM_FIELD_MODULE_TYPES;
-
   // Track command modules that reference existing pages (for dedup)
   const commandPageTargets: Array<{ key: string; title: string; targetPage: string; shortcut?: string }> = [];
 
   // Rovo actions
   const actions: ManifestAction[] = [];
+
+  // Functions a split module names, by type. The frames themselves come
+  // from the module-type registry (splitModule); the function kind is the
+  // parser's business (src/function-registry.ts).
+  const WORKFLOW_TYPES = new Set(['jira:workflowCondition', 'jira:workflowValidator', 'jira:workflowPostFunction']);
+  const registerModuleFunctions = (moduleType: string, mod: any, hasUI: boolean): void => {
+    const resolverFunctionKey: string | undefined = mod.resolver?.function;
+    if (CUSTOM_FIELD_MODULE_TYPES.has(moduleType)) {
+      // The value function runs without a user ("asUser isn't supported")
+      const valueFnKey = mod.value?.function || mod.view?.value?.function;
+      if (valueFnKey) {
+        if (!functions.has(valueFnKey)) {
+          functions.set(valueFnKey, { key: valueFnKey, handler: valueFnKey });
+        }
+        stampFunctionType(valueFnKey, 'customFieldValue');
+      }
+      return;
+    }
+    if (WORKFLOW_TYPES.has(moduleType)) {
+      // Register the direct function (workflowPostFunction has top-level `function`)
+      if (mod.function) {
+        const fnKey = mod.function;
+        if (!functions.has(fnKey)) {
+          functions.set(fnKey, { key: fnKey, handler: fnKey });
+        }
+        stampFunctionType(fnKey, 'workflow');
+      }
+      if (resolverFunctionKey && !functions.has(resolverFunctionKey)) {
+        functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
+      }
+      if (!hasUI) {
+        // No UI resources — the function is still invocable; say so.
+        const exprInfo = mod.expression ? ` (expression: ${mod.expression.substring(0, 50)}...)` : '';
+        console.log(`  ℹ️  Workflow ${moduleType.split(':')[1]} "${mod.key}" — no config UI, function-only${exprInfo}`);
+      }
+      return;
+    }
+    if (moduleType === 'macro' && resolverFunctionKey && !functions.has(resolverFunctionKey)) {
+      functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
+    }
+  };
 
   for (const [moduleType, moduleDefs] of Object.entries(modules)) {
     if (nonUIModuleTypes.has(moduleType)) continue;
@@ -737,243 +765,18 @@ export function parseManifestContent(content: string): ParsedManifest {
       continue;
     }
 
-    // ── Workflow modules: create/edit/view config UIs + function invocation ──
-    const WORKFLOW_TYPES = new Set(['jira:workflowCondition', 'jira:workflowValidator', 'jira:workflowPostFunction']);
-    if (WORKFLOW_TYPES.has(moduleType)) {
+    // ── Split modules: a main resource and/or nested entry points (custom
+    //    fields, macros, workflow rules). The module-type registry says what
+    //    the frames are; the parser registers the module's functions.
+    //    docs/reference/module-types.md
+    const descriptor = moduleTypeDescriptor(moduleType);
+    if (descriptor && splitsFrames(descriptor)) {
       for (const mod of moduleDefs as any[]) {
         if (!mod.key) continue;
-        const baseName = typeof mod.name === 'string' ? mod.name : mod.name?.i18n || mod.key;
-        const resolverFunctionKey = mod.resolver?.function;
-        const endpointKey = mod.resolver?.endpoint;
-
-        // Extract create/edit/view resources as sub-modules
-        const viewModes = [
-          { mode: 'create', resource: mod.create?.resource },
-          { mode: 'edit', resource: mod.edit?.resource },
-          { mode: 'view', resource: mod.view?.resource },
-        ] as const;
-
-        let hasAnyResource = false;
-        for (const { mode, resource } of viewModes) {
-          if (!resource) continue;
-          hasAnyResource = true;
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--${mode}`,
-            title: `${baseName} (${mode.charAt(0).toUpperCase() + mode.slice(1)})`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: resource,
-            viewMode: mode,
-          });
-        }
-
-        // If no resources at all, skip UI — it's function/expression only
-        // Still register the function for invocation
-
-        // Register the direct function (workflowPostFunction has top-level `function`)
-        if (mod.function) {
-          const fnKey = mod.function;
-          if (!functions.has(fnKey)) {
-            functions.set(fnKey, { key: fnKey, handler: fnKey });
-          }
-          stampFunctionType(fnKey, 'workflow');
-        }
-
-        // Register resolver function if present
-        if (resolverFunctionKey && !functions.has(resolverFunctionKey)) {
-          functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
-        }
-
-        // Store expression and errorMessage metadata on the module for invocation context
-        if (!hasAnyResource) {
-          // No UI resources — but we still want this function to be invocable
-          // Log it so devs know it's registered
-          const exprInfo = mod.expression ? ` (expression: ${mod.expression.substring(0, 50)}...)` : '';
-          console.log(`  ℹ️  Workflow ${moduleType.split(':')[1]} "${mod.key}" — no config UI, function-only${exprInfo}`);
-        }
-      }
-      continue;
-    }
-
-    // ── Custom field modules: extract view/edit as separate sub-modules ──
-    if (CUSTOM_FIELD_TYPES.has(moduleType)) {
-      for (const mod of moduleDefs as any[]) {
-        if (!mod.key) continue;
-        const baseName = mod.name
-          ? (typeof mod.name === 'string' ? mod.name : mod.name.i18n || mod.key)
-          : mod.key;
-        const resolver = mod.resolver?.function || mod.resolver?.endpoint;
-        const resolverFunctionKey = mod.resolver?.function;
-        const endpointKey = mod.resolver?.endpoint;
-        const valueFnKey = mod.value?.function || mod.view?.value?.function;
-        const readOnly = mod.readOnly === true;
-        const experienceList = (entry: any): string[] | undefined =>
-          Array.isArray(entry?.experience) && entry.experience.length > 0
-            ? entry.experience.filter((e: unknown): e is string => typeof e === 'string')
-            : undefined;
-
-        // View sub-module
-        const viewResource = mod.view?.resource || mod.resource;
-        if (viewResource) {
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--view`,
-            manifestKey: mod.key,
-            title: `${baseName} (View)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: viewResource,
-            viewMode: 'view',
-            fieldDataType: mod.type,
-            experience: experienceList(mod.view),
-            valueFunctionKey: valueFnKey,
-            readOnly,
-          });
-        }
-
-        // Edit sub-module (optional — not all custom fields have edit UI).
-        // A read-only field has none in Jira: "Read-only fields ... aren't
-        // editable by users, neither through the UI nor the Edit issue REST
-        // API" (manifest-reference/modules/jira-custom-field/ § Read-only
-        // fields), so its edit entry point is never rendered and the sim
-        // registers no sub-module for it.
-        const editResource = mod.edit?.resource;
-        if (editResource && readOnly) {
-          warnings.push({
-            level: 'warning',
-            message: `Custom field "${mod.key}" is readOnly but declares an edit resource. ` +
-              `Read-only fields aren't editable by users through the UI or the Edit issue REST API, ` +
-              `so Jira never renders the edit entry point; "${mod.key}--edit" is not registered. ` +
-              `Remove \`edit:\` or set \`readOnly: false\`.`,
-          });
-        } else if (editResource) {
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--edit`,
-            manifestKey: mod.key,
-            title: `${baseName} (Edit)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: editResource,
-            viewMode: 'edit',
-            fieldDataType: mod.type,
-            experience: experienceList(mod.edit),
-            readOnly,
-          });
-        }
-
-        // The value function runs without a user ("asUser isn't supported")
-        if (valueFnKey) {
-          if (!functions.has(valueFnKey)) {
-            functions.set(valueFnKey, { key: valueFnKey, handler: valueFnKey });
-          }
-          stampFunctionType(valueFnKey, 'customFieldValue');
-        }
-
-        // Warn about missing experience — without it, Jira renders the
-        // built-in control instead of the custom view/edit UI
-        const viewExperience = mod.view?.experience;
-        const editExperience = mod.edit?.experience;
-        if (viewResource && (!Array.isArray(viewExperience) || viewExperience.length === 0)) {
-          warnings.push({
-            level: 'warning',
-            message: `Custom field "${mod.key}" has a view resource but no view.experience. ` +
-              `In Jira, this field will render the built-in control instead of your custom view UI. ` +
-              `Add view.experience (e.g. ["issue-view"]) to your manifest.`,
-          });
-        }
-        if (editResource && !readOnly && (!Array.isArray(editExperience) || editExperience.length === 0)) {
-          warnings.push({
-            level: 'warning',
-            message: `Custom field "${mod.key}" has an edit resource but no edit.experience. ` +
-              `In Jira, this field will render the built-in edit control instead of your custom edit UI. ` +
-              `Add edit.experience (e.g. ["issue-view", "issue-create", "issue-transition"]) to your manifest.`,
-          });
-        }
-      }
-      continue;
-    }
-
-    // ── Macro modules: extract optional config sub-module ──
-    // Macros without config keep their flat module shape (key = mod.key).
-    // Macros with `config.resource` split into --view + --config sub-modules,
-    // mirroring the custom field view/edit pattern.
-    if (moduleType === 'macro') {
-      for (const mod of moduleDefs as any[]) {
-        if (!mod.key) continue;
-        const baseTitle = typeof mod.title === 'string'
-          ? mod.title
-          : (mod.title?.i18n || mod.key);
-        const resolverFunctionKey = mod.resolver?.function;
-        const endpointKey = mod.resolver?.endpoint;
-
-        const configField = mod.config;
-        const configResource = configField && typeof configField === 'object' ? configField.resource : undefined;
-        const hasInlineConfig = configField === true ||
-          (configField && typeof configField === 'object' && !configResource);
-
-        // `render` must survive this hand-built branch: for manual-packaged
-        // resources it is the ONLY UI Kit vs Custom UI signal (bundles can't
-        // be sniffed), and dropping it made every prebuilt UI Kit macro serve
-        // as a blank Custom UI iframe (adversarial 1019 F2).
-        const render = typeof mod.render === 'string' ? { render: mod.render } : {};
-
-        if (configResource && mod.resource) {
-          // Custom config: split into --view + --config sub-modules
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--view`,
-            manifestKey: mod.key,
-            title: `${baseTitle} (View)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: mod.resource,
-            viewMode: 'view',
-            icon: mod.icon,
-            ...render,
-          });
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--config`,
-            manifestKey: mod.key,
-            title: `${baseTitle} (Config)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: configResource,
-            viewMode: 'config',
-            icon: (configField && typeof configField === 'object' ? configField.icon : undefined) || mod.icon,
-            ...render,
-          });
-        } else if (mod.resource) {
-          // No config or inline config — keep the flat shape for backward compat
-          uiModules.push({
-            type: moduleType,
-            key: mod.key,
-            title: baseTitle,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: mod.resource,
-            icon: mod.icon,
-            inlineMacroConfig: hasInlineConfig || undefined,
-            ...render,
-          });
-        }
-
-        if (hasInlineConfig) {
-          warnings.push({
-            level: 'info',
-            message: `Macro "${mod.key}" uses inline config (config: ${configField === true ? 'true' : '{}'}). ` +
-              `forge-sim captures the second ForgeDoc tree from ForgeReconciler.addConfig() and shows ` +
-              `View/Config tabs inside the iframe. Submitting the config form stores the payload and ` +
-              `re-renders the view so useConfig() returns the new values.`,
-          });
-        }
-
-        // Register resolver function if present
-        if (resolverFunctionKey && !functions.has(resolverFunctionKey)) {
-          functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
-        }
+        const split = splitModule(descriptor, moduleType, mod);
+        uiModules.push(...split.frames);
+        warnings.push(...split.warnings);
+        registerModuleFunctions(moduleType, mod, split.frames.length > 0);
       }
       continue;
     }

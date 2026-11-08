@@ -303,3 +303,24 @@ whose `experience` list excludes the selected one should refuse to render (Jira 
 built-in control there); whether the value store should also answer `GET /rest/api/3/issue/{key}`
 under the field's `customfield_<n>` id and accept the private field update API; and whether to
 evaluate Jira expressions at all.
+
+## Macro configuration is scoped per macro module, not per macro instance
+
+A page can hold several instances of one macro, each with its own configuration, keyed in
+Confluence by the instance's `localId`. forge-sim's macro descriptor (`src/module-types/descriptors/macro.ts`)
+scopes the saved config to the manifest module key, so every instance shares one config, and
+every render mints a fresh `localId`. Left because no render surface places two instances of a
+macro on one page yet. A fix must decide whether `localId` becomes a render option that selects
+the instance (with `hostState.scope` reading it) and what the dev page's second instance would
+look like.
+
+## Entry points the manifest schema declares that no descriptor models
+
+The module-type contract test (`src/__tests__/module-type-registry.test.ts`) lists them: the
+`edit` entry point of `jira:dashboardGadget`, `dashboards:widget` and `dashboards:filter`, the
+`config` entry point of a Rovo `action` (today parsed by `src/manifest.ts` as a plain module),
+and `contextConfig` on `jira:customFieldType`. Each sits in `known-bare.ts` or
+`omittedEntryPoints` with a reason. Left because each needs its own context shape and submit
+semantics from its reference page. A fix for any of them is a descriptor (entry point, `describe`
+keys, `hostState`) plus a test; the gadget's is the next one planned.
+

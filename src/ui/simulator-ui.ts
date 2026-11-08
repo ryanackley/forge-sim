@@ -30,8 +30,10 @@ import {
   consumeMissingResolverError,
   setStubCurrentScript,
 } from './bridge.js';
-import { buildForgeContext, contextIssueKey, type ForgeContext, type RenderContextOptions } from '../context.js';
-import { contextModuleKey, CUSTOM_FIELD_MODULE_TYPES } from '../manifest.js';
+import { buildForgeContext, type ForgeContext, type RenderContextOptions } from '../context.js';
+// What a frame's submit persists comes from the module-type registry
+// (docs/reference/module-types.md § Host state).
+import { contextModuleKey, HostStateStore, recordSubmit } from '../module-types/index.js';
 import {
   findByType,
   findFirstByType,
@@ -204,13 +206,6 @@ export class SimulatorUI {
    */
   private macroConfigDocs = new Map<string, ForgeDoc>();
 
-  /**
-   * Per-macro saved config values: moduleKey → name/value map.
-   * Survives between renders so a view rendered after an inline config save
-   * sees the saved values via context.extension.config / useConfig().
-   */
-  private macroConfigs = new Map<string, Record<string, unknown>>();
-
   /** Which module is currently rendering (set before invoke, cleared after) */
   private activeModuleKey: string | null = null;
   /**
@@ -240,11 +235,12 @@ export class SimulatorUI {
   private moduleContexts = new Map<string, ForgeContext>();
 
   /**
-   * Custom field values a `view.submit()` stored, per field and issue — what
-   * the host holds after an edit. buildForgeContext reads them back as
-   * `extension.fieldValue` (src/context.ts); see setFieldValue().
+   * What frames submitted and the host holds: a custom field's value per
+   * issue, a macro's saved config. One store for every module type, keyed by
+   * manifest module key and scope; the context builder reads it back into
+   * the frame's host-state key (docs/reference/module-types.md § Host state).
    */
-  private fieldValues = new Map<string, unknown>();
+  private hostState = new HostStateStore();
 
   /** Cached resource file paths (so we don't re-resolve on refresh) */
   private resolvedResources = new Map<string, string>();
@@ -314,7 +310,7 @@ export class SimulatorUI {
       // Listen for view.submit()/close()/refresh() from app code
       this.viewEventUnbind = onViewEvent((event, payload) => {
         const moduleKey = this.getActiveModule() ?? '(unknown)';
-        if (event === 'submit') this.recordFieldSubmit(moduleKey, payload);
+        if (event === 'submit') this.recordHostStateSubmit(moduleKey, payload);
         const listeners = this.viewEventListeners.get(event);
         if (listeners) {
           for (const fn of listeners) {
@@ -403,28 +399,45 @@ export class SimulatorUI {
    * an `issueKey` the value belongs to renders that name no issue.
    */
   setFieldValue(fieldKey: string, value: unknown, issueKey?: string): void {
-    this.fieldValues.set(this.fieldValueSlot(fieldKey, issueKey), value);
+    this.hostState.set(this.manifestKeyOf(fieldKey), issueKey ?? '', value);
   }
 
   /** The value setFieldValue() or a `view.submit()` stored for the field and issue, if any. */
   getFieldValue(fieldKey: string, issueKey?: string): unknown {
-    return this.fieldValues.get(this.fieldValueSlot(fieldKey, issueKey));
-  }
-
-  private fieldValueSlot(fieldKey: string, issueKey?: string): string {
-    return `${contextModuleKey(this.sim.getManifest(), fieldKey)}\u0000${issueKey ?? ''}`;
+    return this.hostState.get(this.manifestKeyOf(fieldKey), issueKey ?? '');
   }
 
   /**
-   * A custom field edit entry point's `view.submit(value)` is the host
-   * storing the field's value: it lands in the store for the issue the
-   * frame rendered on. Other submits (macro config, modals) are not values.
+   * The host-state value stored for a module and scope: a field's value for
+   * an issue, a macro's config (scope ''). What the registry's `describe`
+   * reads back into the frame's context. `moduleKey` is the manifest module
+   * key; a frame's addressing key is accepted too.
    */
-  private recordFieldSubmit(moduleKey: string, payload: unknown): void {
+  getHostState(moduleKey: string, scope = ''): unknown {
+    return this.hostState.get(this.manifestKeyOf(moduleKey), scope);
+  }
+
+  /** Store a host-state value for a module and scope; see getHostState(). */
+  setHostState(moduleKey: string, scope: string, value: unknown): void {
+    this.hostState.set(this.manifestKeyOf(moduleKey), scope, value);
+  }
+
+  /** The manifest module key behind an addressing key (`--view`, `--edit`, `--config`). */
+  private manifestKeyOf(key: string): string {
+    return contextModuleKey(this.sim.getManifest(), key);
+  }
+
+  /**
+   * A frame's `view.submit()` is the host storing a value when the module
+   * type says that entry point writes host state (a custom field's edit
+   * frame, a macro's config frame); the registry decides and shapes it.
+   * Other submits (view frames, modals) are events only.
+   */
+  private recordHostStateSubmit(moduleKey: string, payload: unknown): void {
     const mod = this.sim.getManifest()?.uiModules.find((m) => m.key === moduleKey);
-    if (!mod || mod.viewMode !== 'edit' || !CUSTOM_FIELD_MODULE_TYPES.has(mod.type)) return;
-    const extension = this.moduleContexts.get(moduleKey)?.extension as Record<string, any> | undefined;
-    this.setFieldValue(mod.manifestKey ?? mod.key, payload, contextIssueKey(extension));
+    if (!mod) return;
+    const extension = this.moduleContexts.get(moduleKey)?.extension as Record<string, unknown> | undefined;
+    recordSubmit(this.hostState, mod, payload, extension);
   }
 
   /** Wait for the next render (reconcile) from any module. Returns the new ForgeDoc. */
@@ -699,8 +712,8 @@ export class SimulatorUI {
       const manifest = this.sim.getManifest();
       const uiModule = manifest?.uiModules.find(m => m.key === moduleKey);
       if (uiModule?.type === 'macro') {
-        const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-        const savedConfig = this.macroConfigs.get(baseKey);
+        const baseKey = uiModule.manifestKey ?? uiModule.key;
+        const savedConfig = this.getMacroConfig(baseKey);
         if (!savedConfig || Object.keys(savedConfig).length === 0) {
           hints.push(
             `Module "${moduleKey}" is a macro and no config has been seeded. ` +
@@ -917,23 +930,13 @@ export class SimulatorUI {
       this.sim, moduleKey, uiModule.type, options ?? {},
     );
 
-    // Macro config injection — three sources, in priority order:
-    //   1. `options.macroConfig` (this render only — one-shot override; F3 from run #8)
-    //   2. A previous `renderInlineConfig().save(values)` for the same key
-    //   3. A previous `sim.ui.setMacroConfig(key, values)` call
-    //
-    // Key shapes:
-    //   - Custom config sub-modules:  "<base>--view" / "<base>--config"
-    //     → strip the suffix to find the saved key
-    //   - Inline config / flat macro:  "<key>"
-    if (uiModule.type === 'macro') {
-      const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-      const oneShot = options?.macroConfig;
-      const saved = this.macroConfigs.get(baseKey) ?? this.macroConfigs.get(moduleKey);
-      const effective = oneShot ?? saved;
-      if (effective !== undefined) {
-        forgeContext.extension = { ...forgeContext.extension, config: effective };
-      }
+    // One-shot macro config: `options.macroConfig` replaces the saved config
+    // for this render only. The saved config itself (setMacroConfig, an
+    // inline save, a config frame's submit) reaches the context through the
+    // registry's `describe` inside buildForgeContext, under any explicit
+    // `context: { config }`.
+    if (uiModule.type === 'macro' && options?.macroConfig !== undefined) {
+      forgeContext.extension = { ...forgeContext.extension, config: options.macroConfig };
     }
 
     this.moduleContexts.set(moduleKey, forgeContext);
@@ -1218,8 +1221,7 @@ export class SimulatorUI {
    * has been saved yet.
    */
   getMacroConfig(moduleKey: string): Record<string, unknown> | undefined {
-    const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-    return this.macroConfigs.get(baseKey) ?? this.macroConfigs.get(moduleKey);
+    return this.hostState.get(this.manifestKeyOf(moduleKey), '') as Record<string, unknown> | undefined;
   }
 
   /**
@@ -1232,8 +1234,7 @@ export class SimulatorUI {
    *   // view sees useConfig() → { age: 5 }
    */
   setMacroConfig(moduleKey: string, values: Record<string, unknown>): void {
-    const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-    this.macroConfigs.set(baseKey, { ...values });
+    this.hostState.set(this.manifestKeyOf(moduleKey), '', { ...values });
   }
 
   /**
@@ -1246,7 +1247,7 @@ export class SimulatorUI {
 
   private makeInlineConfigHandle(moduleKey: string, doc: ForgeDoc): InlineConfigHandle {
     const ui = this;
-    const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
+    const baseKey = ui.manifestKeyOf(moduleKey);
     return {
       get doc() { return ui.macroConfigDocs.get(moduleKey) ?? doc; },
       moduleKey,
@@ -1277,7 +1278,7 @@ export class SimulatorUI {
             merged[k] = v;
           }
         }
-        ui.macroConfigs.set(baseKey, merged);
+        ui.hostState.set(baseKey, '', merged);
       },
       cancel() {
         // No-op for headless: any stored config is preserved (same as the
@@ -1594,10 +1595,9 @@ export class SimulatorUI {
     resetBridge();
     this.moduleDocs.clear();
     this.macroConfigDocs.clear();
-    this.macroConfigs.clear();
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
-    this.fieldValues.clear();
+    this.hostState.clear();
     // Clear the moduleKey→resourcePath cache. Without this, a reset+redeploy
     // sequence that changes a resource path (e.g. renaming foo.jsx → foo.tsx
     // in the manifest) keeps serving the stale path. Tracked as N1.
@@ -1619,10 +1619,9 @@ export class SimulatorUI {
     resetViewEvents();
     this.moduleDocs.clear();
     this.macroConfigDocs.clear();
-    this.macroConfigs.clear();
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
-    this.fieldValues.clear();
+    this.hostState.clear();
     this.resolvedResources.clear();
     this.prebuiltResources.clear();
     this.prebuiltScriptPaths.clear();

@@ -10,3 +10,4 @@ Lookup material shared across local development, testing, and AI-driven use.
 - [Implementation matrix](./implementation-matrix.md) — Forge API → forge-sim status, surface by surface.
 - [Module support](./module-support.md) — per-module-type support level.
 - [Module contexts](./module-contexts.md) — what forge-sim hydrates into `useProductContext()`, and how to inject the rest.
+- [Module types](./module-types.md) — the registry behind every per-module-type rule: entry points the parser splits, placement, the keys a frame is handed, what a submit persists, and the contract test against `@forge/manifest`'s schema

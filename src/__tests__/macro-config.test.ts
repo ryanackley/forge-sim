@@ -360,7 +360,8 @@ describe('macro combined page', () => {
     expect(groups).toHaveLength(1);
     const g = groups[0];
     expect(g.baseKey).toBe('pet-info');
-    expect(g.surface).toBe('macro');
+    expect(g.badge).toBe('Macro');
+    expect(g.submitMode).toBe('config');
     expect(g.title).toBe('Pet Info');
     expect(g.modes.map((m) => m.mode)).toEqual(['view', 'config']);
     expect(g.modes.map((m) => m.label)).toEqual(['View', 'Config']);
@@ -401,7 +402,9 @@ describe('macro combined page', () => {
     expect(entry).toContain('window.__forgeSimBridge');
     // Props are baked into the entry as JSON.
     expect(entry).toContain('"baseKey":"pet-info"');
-    expect(entry).toContain('"surface":"macro"');
+    expect(entry).toContain('"badge":"Macro"');
+    // Save drives the config frame's submit, as the registry says.
+    expect(entry).toContain('"submitMode":"config"');
     // No dev-app code runs in the parent realm — the app runs in the content
     // iframes, so the entry must NOT import the app or the per-mode shell.
     expect(entry).not.toContain('ForgeSimShell');

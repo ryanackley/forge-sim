@@ -698,7 +698,8 @@ describe('custom field combined page', () => {
     expect(groups).toHaveLength(1);
     const g = groups[0];
     expect(g.baseKey).toBe('priority-score');
-    expect(g.surface).toBe('customField');
+    expect(g.badge).toBe('Custom Field');
+    expect(g.submitMode).toBe('edit');
     expect(g.title).toBe('Priority Score');
     expect(g.fieldDataType).toBe('number');
     expect(g.modes.map((m) => m.mode)).toEqual(['view', 'edit']);
@@ -738,7 +739,8 @@ describe('custom field combined page', () => {
     // bundle landed before mounting.
     expect(entry).toContain('window.__forgeSimBridge');
     expect(entry).toContain('"baseKey":"priority-score"');
-    expect(entry).toContain('"surface":"customField"');
+    expect(entry).toContain('"badge":"Custom Field"');
+    expect(entry).toContain('"submitMode":"edit"');
     expect(entry).toContain('"fieldType":"number"');
     // The parent realm never runs the dev app.
     expect(entry).not.toContain('ForgeSimShell');

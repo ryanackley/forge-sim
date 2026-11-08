@@ -72,7 +72,7 @@ Only one hydration shortcut applies per render (`issueKey` wins over `contentId`
 1. **`extension` override** — used as-is (merged over `{ type }`). No hydration. A `context` option passed alongside still applies: canonical fields are promoted to the top level, and loose context fields fill extension gaps under your explicit `extension` keys.
 2. **`issueKey` / `contentId` / `projectKey`** — hydrated via the product API (see the groups below). Mock-first, offline-safe: mock routes answer if registered, a connected account is used if present, and otherwise the context is built from the key itself with no network call.
 3. **`context`** — a raw object. Canonical top-level fields (`accountId`, `cloudId`, `siteUrl`, `environmentId`, `environmentType`, `localId`, `locale`, `timezone`, `license`, `theme`, `surfaceColor`, `userAccess`, `permissions`) are promoted to the top level of the context; everything else is merged into `extension`. A literal `extension` key here throws a `TypeError`; extension data goes through the top-level `extension` option. One smart mapping: `context: { issueKey: 'PROJ-1' }` on a Jira issue module behaves like the `issueKey` shortcut and hydrates.
-4. **Module-type defaults** — project and space modules get canned defaults; custom fields get a mock field value; macros get an empty config; everything else gets bare `{ type }`.
+4. **Module-type defaults** — project and space modules get canned defaults; custom fields get a mock field value; macros get an empty config; everything else gets bare `{ type }`. Which types get which comes from the [module-type registry](./module-types.md): a type's `placement` picks the canned default, its `describe` fills the frame's keys.
 
 Two more layers on the top-level fields:
 
@@ -219,7 +219,7 @@ Sample values by data type:
 
 Every key can be set through `context`, and an explicit value wins: `sim.ui.render('priority-score--view', { issueKey: 'PROJ-1', context: { fieldValue: 87 } })` is a hydrated issue with that value.
 
-**Submitted values.** The edit entry point's `view.submit(value)` is the host storing the field's value for the issue the frame rendered on: the next render of either entry point for that issue reports it as `fieldValue`, headless, over MCP and under `forge-sim dev` alike. It is one store, `sim.ui.getFieldValue(key, issueKey?)` / `sim.ui.setFieldValue(key, value, issueKey?)` ([API](api.md#simui--ui-rendering)); `sim.ui.onSubmit()` still observes the submit, tagged with the sub-module key. Values are not persisted across restarts.
+**Submitted values.** The edit entry point's `view.submit(value)` is the host storing the field's value for the issue the frame rendered on: the next render of either entry point for that issue reports it as `fieldValue`, headless, over MCP and under `forge-sim dev` alike. It is one store, shared with macro config, `sim.ui.getFieldValue(key, issueKey?)` / `sim.ui.setFieldValue(key, value, issueKey?)` ([API](api.md#simui--ui-rendering), [module types](./module-types.md#host-state)); `sim.ui.onSubmit()` still observes the submit, tagged with the sub-module key. Values are not persisted across restarts.
 
 **Read-only fields.** A `readOnly: true` field is not editable by users in Jira, through the UI or the Edit issue API, so an `edit` resource on one is ignored with a parse warning and no `--edit` sub-module exists.
 
@@ -235,7 +235,9 @@ Config can be seeded three ways:
 
 - `sim.ui.render(key, { macroConfig: {...} })` / `forge_ui_render` with `macroConfig` — one-shot, doesn't persist
 - `sim.ui.setMacroConfig(key, {...})` — sticky across renders
-- Submitting the config form in dev mode or via `renderInlineConfig().save(values)`: the saved values persist and are returned on subsequent renders
+- Submitting the config form (`view.submit({ config })` from a config resource, or `renderInlineConfig().save(values)` for inline config): the saved values persist and are returned on subsequent renders, headless, over MCP and under `forge-sim dev` alike
+
+Precedence on a render: the one-shot `macroConfig` option, then an explicit `context: { config }`, then the saved config, then `{}`. The saved config lives in the same host-state store as custom field values (`sim.ui.getHostState('my-macro')`), scoped per macro module, not per macro instance; see [module types](./module-types.md#host-state).
 
 ### Custom config (`config: { resource: '...' }`)
 
@@ -257,8 +259,8 @@ modules:
 - The **View** tab renders `resource: main` exactly like a normal macro.
 - The **Config** tab renders `resource: config-bundle`, typically a `<Form>` with named
   fields (`<Textfield name="age" />`, etc.).
-- Submitting the config form (`view.submit()` or pressing the Save button) stores the
-  payload as the macro's saved config, scoped to the macro's base key.
+- Submitting the config form (`view.submit({ config })` or pressing the Save button) stores the
+  inner `config` object as the macro's saved config, scoped to the macro's key, on every channel.
 - `useConfig()` from `@forge/react` reads `extension.config` from the context. After a
   save, the View tab reloads so the hook returns the new values.
 

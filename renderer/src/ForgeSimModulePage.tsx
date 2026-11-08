@@ -64,22 +64,21 @@ export interface ModulePageMode {
   label: string;
 }
 
-export type ModuleSurface = 'macro' | 'customField' | 'workflow';
-
 export interface ForgeSimModulePageProps {
   /** The combined-page module key (no `--mode` suffix). */
   baseKey: string;
   /** Friendly module title shown as the subtitle. */
   title: string;
-  surface: ModuleSurface;
+  /** The module family, as forge-sim's module-type registry labels it ("Macro", "Custom Field", "Workflow Validator"). */
+  badge: string;
+  /** The mode whose frame receives the Save submit; null → no Save. */
+  submitMode: string | null;
   /** Ordered modes; modes[0] loads immediately, the rest are deferred. */
   modes: ModulePageMode[];
   /** Dev-server WS port for macro/customField reload-on-update. */
   wsPort: number;
   /** Custom-field data type, shown as a secondary badge (custom fields only). */
   fieldType?: string;
-  /** Workflow badge label override (e.g. "Workflow Validator"). */
-  badgeLabel?: string;
   /** Parity warnings surfaced above the content. */
   warnings?: string[];
 }
@@ -91,44 +90,31 @@ interface SurfaceMeta {
   appearance: LozengeAppearance;
   /** Which mode's iframe receives the Save submit; null → no Save. */
   submitMode: string | null;
-  /** WS message type that triggers a view reload; null → no reload. */
-  wsType: string | null;
-  /** WS message field carrying the base key. */
-  wsKeyField: string | null;
+  /** Whether a dev-server `hostStateUpdate` for this module reloads the view. */
+  reloadsOnHostState: boolean;
   warningTitle: string;
 }
 
-function surfaceMetaFor(props: ForgeSimModulePageProps): SurfaceMeta {
-  switch (props.surface) {
-    case 'macro':
-      return {
-        badge: props.badgeLabel ?? 'Macro',
-        appearance: 'success',
-        submitMode: 'config',
-        wsType: 'macroConfigUpdate',
-        wsKeyField: 'macroKey',
-        warningTitle: 'Parity Note',
-      };
-    case 'customField':
-      return {
-        badge: props.badgeLabel ?? 'Custom Field',
-        appearance: 'new',
-        submitMode: 'edit',
-        wsType: 'fieldValueUpdate',
-        wsKeyField: 'fieldKey',
-        warningTitle: 'Parity Warning',
-      };
-    case 'workflow':
-    default:
-      return {
-        badge: props.badgeLabel ?? 'Workflow',
-        appearance: 'removed',
-        submitMode: null,
-        wsType: null,
-        wsKeyField: null,
-        warningTitle: 'Parity Note',
-      };
-  }
+/**
+ * Presentation per family. The facts (which mode saves, whether a save
+ * reloads the view) arrive as props from forge-sim's module-type registry;
+ * only the colours live here.
+ */
+function surfaceMetaFor(badge: string, submitMode: string | null): SurfaceMeta {
+  const appearance: LozengeAppearance = badge === 'Macro'
+    ? 'success'
+    : badge === 'Custom Field'
+      ? 'new'
+      : badge.startsWith('Workflow')
+        ? 'removed'
+        : 'default';
+  return {
+    badge,
+    appearance,
+    submitMode,
+    reloadsOnHostState: submitMode !== null,
+    warningTitle: badge === 'Custom Field' ? 'Parity Warning' : 'Parity Note',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -151,18 +137,15 @@ interface ModulePageInnerProps extends ForgeSimModulePageProps {
 function ModulePageInner({
   baseKey,
   title,
-  surface,
+  badge,
+  submitMode,
   modes,
   wsPort,
   fieldType,
-  badgeLabel,
   warnings,
   initialColorMode,
 }: ModulePageInnerProps) {
-  const meta = useMemo(
-    () => surfaceMetaFor({ baseKey, title, surface, modes, wsPort, fieldType, badgeLabel, warnings }),
-    [baseKey, title, surface, modes, wsPort, fieldType, badgeLabel, warnings],
-  );
+  const meta = useMemo(() => surfaceMetaFor(badge, submitMode), [badge, submitMode]);
 
   const firstMode = modes[0]?.mode;
   const [activeMode, setActiveMode] = useState<string>(firstMode);
@@ -258,10 +241,11 @@ function ModulePageInner({
     window.addEventListener('message', onMessage);
 
     // 4. Reload-on-update (macro Config Save / custom-field Edit submit). The
-    //    dev server broadcasts after storing the new config/value; we switch to
-    //    View and reload the view iframe so useConfig() picks up fresh data.
+    //    dev server stores the submitted value and broadcasts
+    //    `hostStateUpdate` for the module; we switch to View and reload the
+    //    view iframe so useConfig() / the field value re-reads.
     let ws: WebSocket | undefined;
-    if (meta.wsType && meta.wsKeyField) {
+    if (meta.reloadsOnHostState) {
       try {
         ws = new WebSocket(`ws://localhost:${wsPort}`);
         ws.onmessage = (evt) => {
@@ -271,7 +255,7 @@ function ModulePageInner({
           } catch {
             return;
           }
-          if (msg && msg.type === meta.wsType && msg[meta.wsKeyField!] === baseKey) {
+          if (msg && msg.type === 'hostStateUpdate' && msg.moduleKey === baseKey) {
             setActiveMode('view');
             const viewFrame = frames['view'];
             if (viewFrame && viewFrame.src) viewFrame.src = viewFrame.src; // reload

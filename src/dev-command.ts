@@ -29,6 +29,10 @@ import { createDevServer } from './dev-server.js';
 import { parseManifest, type ParsedManifest, type ManifestUIModule, BACKGROUND_SCRIPT_TYPES, getCompatibleBackgroundScripts } from './manifest.js';
 import { saveState, loadState, clearState, claimStateLock, ownsStateLock, releaseStateLock } from './persistence.js';
 import { buildDefaultContext, buildForgeContext, contextFlagForModuleType, type RenderContextOptions } from './context.js';
+// Which frames a split module has, their order and which one's submit the
+// Save button drives come from the module-type registry
+// (docs/reference/module-types.md).
+import { moduleTypeDescriptor, frameOrder, frameSuffix, hostStateOf, entryPointLabel, type EntryPointName, type ModuleTypeDescriptor } from './module-types/index.js';
 import { createWebTriggerHandler } from './web-trigger.js';
 import { startTypeCheckWatch, type TypeCheckWatcher } from './type-checker.js';
 import { contentTypeFor } from './mime.js';
@@ -458,13 +462,16 @@ boot().catch((err) => {
 `;
 }
 
-// ── Combined Module Page (nested surfaces) ────────────────────────────────
+// ── Combined Module Page (split modules) ─────────────────────────────────
 //
-// Macros, custom fields, and workflow config modules all share the same
-// shape: one PARENT page hosting per-mode content iframes. The parent is now
-// a top-level Atlaskit React document (ForgeSimModulePage) so the gear popover
-// + render badge pin to the real browser viewport instead of a child iframe's.
-// These three surfaces are unified into a single "module page group" model.
+// A manifest module the registry splits into frames (a custom field's view
+// and edit, a macro's view and config, a workflow rule's create / edit /
+// view) gets one PARENT page hosting a content iframe per frame. The parent
+// is a top-level Atlaskit React document (ForgeSimModulePage) so the gear
+// popover + render badge pin to the real browser viewport instead of a child
+// iframe's. Which frames exist, their order and which one's submit the Save
+// button drives come from the module-type registry
+// (docs/reference/module-types.md).
 
 export interface ModulePageMode {
   /** URL/key suffix: 'view' | 'config' | 'edit' | 'create'. */
@@ -473,107 +480,80 @@ export interface ModulePageMode {
   label: string;
 }
 
-export type ModulePageSurface = 'macro' | 'customField' | 'workflow';
-
 export interface ModulePageGroup {
-  /** The combined-page module key (no `--mode` suffix). */
+  /** The combined-page module key: the manifest module's key. */
   baseKey: string;
+  /** The manifest module type. */
+  type: string;
   title: string;
-  surface: ModulePageSurface;
+  /** The family badge, as the registry labels the type ("Macro", "Custom Field"). */
+  badge: string;
   /** Ordered modes; modes[0] loads immediately, the rest are deferred. */
   modes: ModulePageMode[];
+  /** The addressing keys of the frames in the group. */
+  frames: string[];
+  /** The mode whose frame's submit writes host state (Save goes there); null when none does. */
+  submitMode: string | null;
   /** Custom-field data type (custom fields only). */
   fieldDataType?: string;
-  /** Workflow badge label override (e.g. "Workflow Validator"). */
-  badgeLabel?: string;
 }
 
 /**
- * Collapse the `--<mode>` split UI modules back into combined-page groups,
- * one per nested surface. Mirrors the grouping the three retired vanilla-HTML
- * generators used to do inline, but produces a single unified model consumed
- * by both routing (base-key rewrite) and generation (temp-dir entry).
+ * Which frame of its type a module is: its parsed `viewMode`, else the role
+ * whose suffix its key ends with (test doubles name frames by key alone).
+ * Undefined for a module the parser left flat.
+ */
+function frameRole(descriptor: ModuleTypeDescriptor, mod: ManifestUIModule): EntryPointName | undefined {
+  if (mod.viewMode) return mod.viewMode;
+  for (const role of frameOrder(descriptor)) {
+    const suffix = frameSuffix(descriptor, role);
+    if (suffix && mod.key.endsWith(suffix)) return role;
+  }
+  return undefined;
+}
+
+/**
+ * Collapse the frames the parser split out of one manifest module back into
+ * a combined-page group. A module the parser left flat (a macro without
+ * `config.resource`) is not a group.
  */
 export function computeModulePageGroups(modules: DetectedModule[]): ModulePageGroup[] {
   const groups = new Map<string, ModulePageGroup>();
 
-  const ensure = (
-    baseKey: string,
-    surface: ModulePageSurface,
-    title: string,
-    extras?: { fieldDataType?: string; badgeLabel?: string },
-  ): ModulePageGroup => {
-    let g = groups.get(baseKey);
-    if (!g) {
-      g = { baseKey, title, surface, modes: [], ...extras };
-      groups.set(baseKey, g);
-    }
-    return g;
-  };
-
   for (const dm of modules) {
     const mod = dm.module;
-    const key = mod.key;
-    const type = mod.type;
-
-    // ── Custom fields: <base>--view / <base>--edit ──────────────────────
-    if (type === 'jira:customField' || type === 'jira:customFieldType') {
-      const m = key.match(/^(.*)--(view|edit)$/);
-      if (!m) continue;
-      const baseKey = m[1];
-      const mode = m[2];
-      const title = (mod.title || baseKey).replace(/ \((View|Edit)\)$/, '');
-      const g = ensure(baseKey, 'customField', title, {
-        fieldDataType: mod.fieldDataType,
-      });
-      if (mod.fieldDataType && !g.fieldDataType) g.fieldDataType = mod.fieldDataType;
-      g.modes.push({ mode, label: mode === 'view' ? 'View' : 'Edit' });
-      continue;
+    const descriptor = moduleTypeDescriptor(mod.type);
+    if (!descriptor) continue;
+    const role = frameRole(descriptor, mod);
+    if (!role) continue;
+    const suffix = frameSuffix(descriptor, role);
+    const baseKey = mod.manifestKey
+      ?? (suffix && mod.key.endsWith(suffix) ? mod.key.slice(0, -suffix.length) : mod.key);
+    const label = entryPointLabel(role);
+    const title = (mod.title || baseKey).replace(new RegExp(` \\(${label}\\)$`), '');
+    let g = groups.get(baseKey);
+    if (!g) {
+      g = {
+        baseKey,
+        type: mod.type,
+        title,
+        badge: descriptor.label,
+        modes: [],
+        frames: [],
+        submitMode: hostStateOf(mod.type)?.writtenBy ?? null,
+      };
+      groups.set(baseKey, g);
     }
-
-    // ── Workflow modules: <base>--create / --edit / --view ──────────────
-    if (
-      type === 'jira:workflowValidator' ||
-      type === 'jira:workflowCondition' ||
-      type === 'jira:workflowPostFunction'
-    ) {
-      const m = key.match(/^(.*)--(create|edit|view)$/);
-      if (!m) continue;
-      const baseKey = m[1];
-      const mode = m[2];
-      const title = (mod.title || baseKey).replace(/ \((Create|Edit|View)\)$/, '');
-      const typeLabel = type.split(':')[1]?.replace(/^workflow/, '') || 'Module';
-      const g = ensure(baseKey, 'workflow', title, {
-        badgeLabel: `Workflow ${typeLabel}`,
-      });
-      const label = mode === 'create' ? 'Create' : mode === 'edit' ? 'Edit' : 'View';
-      g.modes.push({ mode, label });
-      continue;
-    }
-
-    // ── Macros: <base>--view / <base>--config ───────────────────────────
-    if (type === 'macro') {
-      const m = key.match(/^(.*)--(view|config)$/);
-      if (!m) continue;
-      const baseKey = m[1];
-      const mode = m[2];
-      const title = (mod.title || baseKey).replace(/ \((View|Config)\)$/, '');
-      const g = ensure(baseKey, 'macro', title);
-      g.modes.push({ mode, label: mode === 'view' ? 'View' : 'Config' });
-      continue;
-    }
+    if (mod.fieldDataType && !g.fieldDataType) g.fieldDataType = mod.fieldDataType;
+    g.modes.push({ mode: role, label });
+    g.frames.push(mod.key);
   }
 
-  // Stable mode ordering per surface so modes[0] (the immediate-load frame)
-  // is deterministic: view first for macros/fields, create→edit→view for wf.
-  const order: Record<ModulePageSurface, string[]> = {
-    macro: ['view', 'config'],
-    customField: ['view', 'edit'],
-    workflow: ['create', 'edit', 'view'],
-  };
+  // Registry order, so modes[0] (the immediate-load frame) is deterministic:
+  // the main resource first, then the entry points as declared.
   for (const g of groups.values()) {
-    const rank = order[g.surface];
-    g.modes.sort((a, b) => rank.indexOf(a.mode) - rank.indexOf(b.mode));
+    const rank = frameOrder(moduleTypeDescriptor(g.type)!);
+    g.modes.sort((a, b) => rank.indexOf(a.mode as EntryPointName) - rank.indexOf(b.mode as EntryPointName));
   }
 
   return Array.from(groups.values());
@@ -593,12 +573,12 @@ export function generateModulePageEntry(
   const props = {
     baseKey: group.baseKey,
     title: group.title,
-    surface: group.surface,
+    badge: group.badge,
+    submitMode: group.submitMode,
     modes: group.modes,
     wsPort,
     // The renderer's prop for the data-type lozenge (ForgeSimModulePage).
     fieldType: group.fieldDataType,
-    badgeLabel: group.badgeLabel,
     warnings,
   };
 
@@ -607,7 +587,7 @@ export function generateModulePageEntry(
  * Auto-generated by forge-sim dev
  * DO NOT EDIT — this file is regenerated on every run
  *
- * Combined module page for a nested surface (${group.surface}). Top-level
+ * Combined module page for a split module (${group.type}). Top-level
  * Atlaskit React document; per-mode content renders in child iframes.
  */
 
@@ -847,64 +827,11 @@ export function generateModulePickerHtml(modules: DetectedModule[]): string {
   const uiModules = modules.filter((m) => !BACKGROUND_SCRIPT_TYPES.has(m.module.type));
   const bgModules = modules.filter((m) => BACKGROUND_SCRIPT_TYPES.has(m.module.type));
 
-  // Group custom field view/edit sub-modules together
-  const CUSTOM_FIELD_TYPES = new Set(['jira:customField', 'jira:customFieldType']);
-  const WORKFLOW_TYPES = new Set(['jira:workflowCondition', 'jira:workflowValidator', 'jira:workflowPostFunction']);
-  const customFieldModules = uiModules.filter((m) => CUSTOM_FIELD_TYPES.has(m.module.type));
-  const workflowModules = uiModules.filter((m) => WORKFLOW_TYPES.has(m.module.type));
-  // Macros only get grouped when they have view+config sub-modules (--view / --config suffix).
-  // Flat macros (no config, or inline config) stay in the regular module list.
-  const macroModulesWithConfig = uiModules.filter((m) =>
-    m.module.type === 'macro' &&
-    (m.module.viewMode === 'view' || m.module.viewMode === 'config'),
-  );
-  const groupedKeys = new Set<string>([
-    ...customFieldModules.map((m) => m.module.key),
-    ...workflowModules.map((m) => m.module.key),
-    ...macroModulesWithConfig.map((m) => m.module.key),
-  ]);
+  // Frames the parser split out of one manifest module share a combined
+  // page; a module left flat lists on its own (docs/reference/module-types.md).
+  const groups = computeModulePageGroups(uiModules);
+  const groupedKeys = new Set(groups.flatMap((g) => g.frames));
   const regularModules = uiModules.filter((m) => !groupedKeys.has(m.module.key));
-
-  // Group custom fields by base key (strip --view/--edit suffix)
-  const cfGroups = new Map<string, { view?: DetectedModule; edit?: DetectedModule; type: string; title: string; fieldDataType?: string }>();
-  for (const m of customFieldModules) {
-    const baseKey = m.module.key.replace(/--(?:view|edit)$/, '');
-    if (!cfGroups.has(baseKey)) {
-      // Strip " (View)" / " (Edit)" from title for the group label
-      const baseTitle = (m.module.title || baseKey).replace(/ \((?:View|Edit)\)$/, '');
-      cfGroups.set(baseKey, { type: m.module.type, title: baseTitle, fieldDataType: m.module.fieldDataType });
-    }
-    const group = cfGroups.get(baseKey)!;
-    if (m.module.viewMode === 'view') group.view = m;
-    else if (m.module.viewMode === 'edit') group.edit = m;
-  }
-
-  // Group workflow modules by base key (strip --create/--edit/--view suffix)
-  const wfGroups = new Map<string, { create?: DetectedModule; edit?: DetectedModule; view?: DetectedModule; type: string; title: string }>();
-  for (const m of workflowModules) {
-    const baseKey = m.module.key.replace(/--(?:create|edit|view)$/, '');
-    if (!wfGroups.has(baseKey)) {
-      const baseTitle = (m.module.title || baseKey).replace(/ \((?:Create|Edit|View)\)$/, '');
-      wfGroups.set(baseKey, { type: m.module.type, title: baseTitle });
-    }
-    const group = wfGroups.get(baseKey)!;
-    if (m.module.viewMode === 'create') group.create = m;
-    else if (m.module.viewMode === 'edit') group.edit = m;
-    else if (m.module.viewMode === 'view') group.view = m;
-  }
-
-  // Group macro view/config sub-modules together by base key
-  const macroGroups = new Map<string, { view?: DetectedModule; config?: DetectedModule; title: string }>();
-  for (const m of macroModulesWithConfig) {
-    const baseKey = m.module.key.replace(/--(?:view|config)$/, '');
-    if (!macroGroups.has(baseKey)) {
-      const baseTitle = (m.module.title || baseKey).replace(/ \((?:View|Config)\)$/, '');
-      macroGroups.set(baseKey, { title: baseTitle });
-    }
-    const group = macroGroups.get(baseKey)!;
-    if (m.module.viewMode === 'view') group.view = m;
-    else if (m.module.viewMode === 'config') group.config = m;
-  }
 
   const regularRows = regularModules.map((m) => {
     const modeBadge = m.mode === 'uikit'
@@ -936,70 +863,30 @@ export function generateModulePickerHtml(modules: DetectedModule[]): string {
       </a>`;
   }).join('');
 
-  // Custom field rows — link to combined view/edit page
-  const cfRows = [...cfGroups.entries()].map(([baseKey, group]) => {
-    const fieldBadge = `<span style="background:#6554C0;color:#fff;padding:2px 8px;border-radius:3px;font-size:12px">Custom Field</span>`;
+  // One row per combined page, badged by family.
+  const BADGE_COLORS: Record<string, string> = { 'Custom Field': '#6554C0', Macro: '#36B37E' };
+  const groupRows = groups.map((group) => {
+    const color = BADGE_COLORS[group.badge] ?? (group.badge.startsWith('Workflow') ? '#FF5630' : '#505F79');
+    const badge = `<span style="background:${color};color:#fff;padding:2px 8px;border-radius:3px;font-size:12px">${group.badge}</span>`;
     const typeBadge = group.fieldDataType
       ? `<span style="background:#EBECF0;color:#505F79;padding:2px 8px;border-radius:3px;font-size:12px">${group.fieldDataType}</span>`
       : '';
-    const hasView = !!group.view;
-    const hasEdit = !!group.edit;
-    const modes = [hasView ? 'view' : '', hasEdit ? 'edit' : ''].filter(Boolean).join(' + ');
+    const modes = group.modes.map((m) => m.mode).join(' + ');
 
     return `
-      <a href="/module/${baseKey}/" style="display:block;padding:16px 20px;border:1px solid #DFE1E6;border-radius:8px;margin-bottom:12px;text-decoration:none;color:inherit;transition:box-shadow 0.15s">
+      <a href="/module/${group.baseKey}/" style="display:block;padding:16px 20px;border:1px solid #DFE1E6;border-radius:8px;margin-bottom:12px;text-decoration:none;color:inherit;transition:box-shadow 0.15s">
         <div style="display:flex;align-items:center;gap:12px">
           <div style="flex:1">
-            <div style="font-size:16px;font-weight:600;color:#172B4D">${baseKey}</div>
+            <div style="font-size:16px;font-weight:600;color:#172B4D">${group.baseKey}</div>
             <div style="font-size:13px;color:#6B778C;margin-top:4px">${group.type} — ${group.title}</div>
             <div style="font-size:12px;color:#97A0AF;margin-top:4px">${modes}</div>
           </div>
-          <div style="display:flex;gap:6px">${fieldBadge}${typeBadge}</div>
+          <div style="display:flex;gap:6px">${badge}${typeBadge}</div>
         </div>
       </a>`;
   }).join('');
 
-  // Workflow rows — link to combined create/edit/view page
-  const wfRows = [...wfGroups.entries()].map(([baseKey, group]) => {
-    const typeName = group.type.split(':')[1]!; // workflowCondition → Condition, etc.
-    const typeLabel = typeName.replace(/^workflow/, '');
-    const badge = `<span style="background:#FF5630;color:#fff;padding:2px 8px;border-radius:3px;font-size:12px">Workflow ${typeLabel}</span>`;
-    const modes = [group.create ? 'Create' : '', group.edit ? 'Edit' : '', group.view ? 'View' : ''].filter(Boolean).join(' / ');
-
-    return `
-      <a href="/module/${baseKey}/" style="display:block;padding:16px 20px;border:1px solid #DFE1E6;border-radius:8px;margin-bottom:12px;text-decoration:none;color:inherit;transition:box-shadow 0.15s">
-        <div style="display:flex;align-items:center;gap:12px">
-          <div style="flex:1">
-            <div style="font-size:16px;font-weight:600;color:#172B4D">${baseKey}</div>
-            <div style="font-size:13px;color:#6B778C;margin-top:4px">${group.type} — ${group.title}</div>
-            <div style="font-size:12px;color:#97A0AF;margin-top:4px">Config UI: ${modes}</div>
-          </div>
-          ${badge}
-        </div>
-      </a>`;
-  }).join('');
-
-  // Macro rows — link to combined view/config page
-  const macroRows = [...macroGroups.entries()].map(([baseKey, group]) => {
-    const macroBadge = `<span style="background:#36B37E;color:#fff;padding:2px 8px;border-radius:3px;font-size:12px">Macro</span>`;
-    const hasView = !!group.view;
-    const hasConfig = !!group.config;
-    const modes = [hasView ? 'view' : '', hasConfig ? 'config' : ''].filter(Boolean).join(' + ');
-
-    return `
-      <a href="/module/${baseKey}/" style="display:block;padding:16px 20px;border:1px solid #DFE1E6;border-radius:8px;margin-bottom:12px;text-decoration:none;color:inherit;transition:box-shadow 0.15s">
-        <div style="display:flex;align-items:center;gap:12px">
-          <div style="flex:1">
-            <div style="font-size:16px;font-weight:600;color:#172B4D">${baseKey}</div>
-            <div style="font-size:13px;color:#6B778C;margin-top:4px">macro — ${group.title}</div>
-            <div style="font-size:12px;color:#97A0AF;margin-top:4px">${modes}</div>
-          </div>
-          ${macroBadge}
-        </div>
-      </a>`;
-  }).join('');
-
-  const rows = regularRows + cfRows + wfRows + macroRows;
+  const rows = regularRows + groupRows;
 
   // Show background scripts in a separate section if they exist but aren't linked to any UI module
   const orphanBg = bgModules.filter((bg) => {
@@ -1016,7 +903,7 @@ export function generateModulePickerHtml(modules: DetectedModule[]): string {
       </div>`
     : '';
 
-  const uiCount = regularModules.length + cfGroups.size + wfGroups.size + macroGroups.size;
+  const uiCount = regularModules.length + groups.length;
 
   return `<!DOCTYPE html>
 <html lang="en">

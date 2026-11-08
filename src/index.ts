@@ -107,6 +107,31 @@ export { SimulatorUI } from './ui/index.js';
 export type { ForgeDoc, BridgeCall } from './ui/index.js';
 export { buildForgeContext, buildDefaultContext, themeState, customFieldId, customFieldTypeAri, contextIssueKey } from './context.js';
 export type { ForgeContext, ForgeThemeState, ForgeColorMode, RenderContextOptions, ContextOverride } from './context.js';
+// The module-type registry: one descriptor per Forge module type
+// (docs/reference/module-types.md).
+export {
+  MODULE_TYPE_DESCRIPTORS,
+  KNOWN_BARE_MODULE_TYPES,
+  moduleTypeDescriptor,
+  placementOf,
+  hostStateOf,
+  describeFrame,
+  frameOrder,
+  splitModule,
+  HostStateStore,
+  recordSubmit,
+  sampleFieldValue,
+} from './module-types/index.js';
+export type {
+  ModuleTypeDescriptor,
+  EntryPointName,
+  PlacementKind,
+  EntryPointSpec,
+  MainResourceSpec,
+  FrameInput,
+  HostStateSpec,
+  KnownBareModuleType,
+} from './module-types/index.js';
 
 // Backward-compat UI exports (deprecated — prefer sim.ui.*)
 export {

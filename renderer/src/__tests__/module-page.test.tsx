@@ -23,7 +23,8 @@ import * as bridgeShim from '../bridge/forge-bridge-shim';
 const macroProps: ForgeSimModulePageProps = {
   baseKey: 'hello-macro',
   title: 'Hello Macro',
-  surface: 'macro',
+  badge: 'Macro',
+  submitMode: 'config',
   modes: [
     { mode: 'view', label: 'View' },
     { mode: 'config', label: 'Config' },
@@ -160,7 +161,7 @@ describe('ForgeSimModulePage — nested-surface parent page', () => {
     expect(lastWs).not.toBeNull();
     await act(async () => {
       lastWs.onmessage?.({
-        data: JSON.stringify({ type: 'macroConfigUpdate', macroKey: macroProps.baseKey }),
+        data: JSON.stringify({ type: 'hostStateUpdate', moduleKey: macroProps.baseKey, key: 'config' }),
       });
     });
 
