@@ -600,7 +600,7 @@ Module types recognized by forge-sim manifest parser.
 | `jira:globalPage` | ✅ | Parsed and renderable |
 | `jira:projectPage` | ✅ | Parsed and renderable |
 | `jira:adminPage` | ✅ | Parsed and renderable |
-| `jira:dashboardGadget` | ✅ | Parsed and renderable |
+| `jira:dashboardGadget` | ✅ | View and edit entry points, `gadgetConfiguration` from the edit view's submit, `dashboard.id` / `gadget.id`, refresh (`sim.ui.refreshGadget()`, `JIRA_DASHBOARD_GADGET_REFRESH`). No auto-refresh timer |
 | `confluence:globalPage` | ✅ | Parsed and renderable |
 | `confluence:spacePage` | ✅ | Parsed and renderable |
 | `confluence:contentAction` | ✅ | Parsed and renderable |

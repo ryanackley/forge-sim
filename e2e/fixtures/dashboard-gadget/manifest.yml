@@ -1,0 +1,31 @@
+modules:
+  jira:dashboardGadget:
+    # One resource for both modes, branching on extension.entryPoint, and a
+    # refresh the app handles itself.
+    - key: stats
+      title: Stats
+      description: A gadget with an edit view that handles its own refresh
+      thumbnail: https://example.com/stats.svg
+      resource: stats-resource
+      render: native
+      refreshable: false
+      edit:
+        resource: stats-resource
+        render: native
+    # No edit view, Jira's default refresh.
+    - key: clock
+      title: Clock
+      description: A gadget on the default refresh behaviour
+      thumbnail: https://example.com/clock.svg
+      resource: clock-resource
+      render: native
+resources:
+  - key: stats-resource
+    path: src/stats.tsx
+  - key: clock-resource
+    path: src/clock.tsx
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/dashboard-gadget-test
+  name: Dashboard Gadget Test

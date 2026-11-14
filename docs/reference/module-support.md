@@ -79,7 +79,7 @@ These all follow the **UI + Resolver** or **UI + Custom UI** pattern. They have 
 | `jira:adminPage` | ✅ Full | `{ type }` | Admin settings page |
 | `jira:projectSettingsPage` | ✅ Full | `project: { key, id }` | Same project context as `jira:projectPage` (hydrated via `JIRA_PROJECT_MODULES` set in `context.ts`). No settings-specific subfields. |
 | `jira:personalSettingsPage` | ⚠️ Partial | Generic | Parsed as UI module. No user-settings-specific context. (Preview) |
-| `jira:dashboardGadget` | ✅ Full | `{ type }` | Dashboard widget |
+| `jira:dashboardGadget` | ✅ Full | `gadgetConfiguration`, `dashboard.id`, `gadget.id`; `entryPoint: 'edit'` on the edit view | `<key>--view` / `<key>--edit` when the manifest has `edit.resource`. The edit view's `view.submit()` becomes the configuration; `sim.ui.refreshGadget()` reloads the gadget or sends `JIRA_DASHBOARD_GADGET_REFRESH` (`refreshable: false`). No auto-refresh timer, no `location`. See [module contexts](./module-contexts.md#dashboard-gadgets). |
 | `jira:issueNavigatorAction` | ⚠️ Partial | Generic | Parsed as UI module. No issue-navigator-specific context. (Preview) |
 | `jira:backlogAction` | ⚠️ Partial | Generic | Parsed as UI module. No backlog-specific context. (Preview) |
 | `jira:boardAction` | ⚠️ Partial | Generic | Parsed as UI module. No board-specific context. (Preview) |

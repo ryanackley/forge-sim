@@ -29,11 +29,16 @@ import {
   consumeRenderError,
   consumeMissingResolverError,
   setStubCurrentScript,
+  dropModuleEventListeners,
+  deliverHostEvent,
 } from './bridge.js';
 import { buildForgeContext, type ForgeContext, type RenderContextOptions } from '../context.js';
 // What a frame's submit persists comes from the module-type registry
 // (docs/reference/module-types.md § Host state).
-import { contextModuleKey, HostStateStore, recordSubmit } from '../module-types/index.js';
+import {
+  contextModuleKey, HostStateStore, recordSubmit,
+  GADGET_REFRESH_EVENT, gadgetId, planGadgetRefresh, type GadgetRefreshPlan,
+} from '../module-types/index.js';
 import {
   findByType,
   findFirstByType,
@@ -434,10 +439,89 @@ export class SimulatorUI {
    * Other submits (view frames, modals) are events only.
    */
   private recordHostStateSubmit(moduleKey: string, payload: unknown): void {
-    const mod = this.sim.getManifest()?.uiModules.find((m) => m.key === moduleKey);
-    if (!mod) return;
     const extension = this.moduleContexts.get(moduleKey)?.extension as Record<string, unknown> | undefined;
-    recordSubmit(this.hostState, mod, payload, extension);
+    this.recordFrameSubmit(moduleKey, payload, extension);
+  }
+
+  /**
+   * Apply a frame's `view.submit()` to the host-state store, given the
+   * extension the frame rendered with (its scope is read off it). Returns
+   * what was stored, or undefined when the frame's submit is an event only.
+   * The dev server calls this for a browser frame's submit.
+   * @internal
+   */
+  recordFrameSubmit(
+    moduleKey: string,
+    payload: unknown,
+    extension: Record<string, unknown> | undefined,
+  ): { manifestKey: string; key: string; scope: string; value: unknown } | undefined {
+    const mod = this.sim.getManifest()?.uiModules.find((m) => m.key === moduleKey);
+    if (!mod) return undefined;
+    const stored = recordSubmit(this.hostState, mod, payload, extension);
+    if (stored?.warning) console.warn(`[forge-sim] "${moduleKey}" view.submit(): ${stored.warning}`);
+    return stored;
+  }
+
+  // ── Dashboard gadget refresh ──────────────────────────────────────────
+
+  /**
+   * What a dashboard refresh does to the deployed gadgets: which view frames
+   * Jira reloads and which frames get `JIRA_DASHBOARD_GADGET_REFRESH`.
+   * `gadgetIdOf` supplies the id a gadget's frame rendered with.
+   * @internal
+   */
+  planGadgetRefresh(moduleKey: string | undefined, gadgetIdOf: (manifestKey: string) => string | undefined): GadgetRefreshPlan {
+    const manifest = this.sim.getManifest();
+    if (moduleKey === undefined) return planGadgetRefresh(manifest);
+    const manifestKey = this.manifestKeyOf(moduleKey);
+    return planGadgetRefresh(manifest, { manifestKey, gadgetId: gadgetIdOf(manifestKey) ?? gadgetId(manifestKey) });
+  }
+
+  /**
+   * Press a refresh button on the simulated dashboard. With a gadget's key
+   * (the manifest key, or one of its frames') it is that gadget's own
+   * button; without one it is the dashboard's.
+   *
+   * A gadget on Jira's default behaviour is reloaded: its rendered view
+   * frame is rendered again with the options it was rendered with. A gadget
+   * with `refreshable: false` in the manifest is left mounted and the event
+   * goes out instead: `JIRA_DASHBOARD_GADGET_REFRESH` reaches every rendered
+   * gadget frame that was not reloaded, with `{ origin: 'gadget', gadgetId }`
+   * for a gadget's button and `{ origin: 'dashboard' }` for the dashboard's.
+   * A gadget's own button on default behaviour sends no event.
+   *
+   * Resolves once every frame it touched has gone quiet, so the docs read
+   * after it are the refreshed ones.
+   *
+   *   await sim.ui.refreshGadget('stats');   // the gadget's refresh button
+   *   await sim.ui.refreshGadget();          // the dashboard's
+   */
+  async refreshGadget(moduleKey?: string): Promise<void> {
+    const renderedGadgetId = (manifestKey: string): string | undefined => {
+      for (const [key, ctx] of this.moduleContexts) {
+        if (this.manifestKeyOf(key) !== manifestKey) continue;
+        const id = (ctx.extension as { gadget?: { id?: unknown } } | undefined)?.gadget?.id;
+        if (typeof id === 'string' || typeof id === 'number') return String(id);
+      }
+      return undefined;
+    };
+    const plan = this.planGadgetRefresh(moduleKey, renderedGadgetId);
+    // One frame at a time, each left to go quiet before the next. Frames
+    // share React's scheduler here, and a re-render that lands in a tick
+    // another frame scheduled is filed under that frame's key.
+    const quiet = () => this.settle(undefined, { warnOnTimeout: false });
+    for (const key of plan.reload) {
+      if (!this.moduleDocs.has(key)) continue;
+      await this.refresh(key);
+      await quiet();
+    }
+    if (plan.event) {
+      for (const key of plan.audience) {
+        if (!this.moduleDocs.has(key)) continue;
+        const called = await deliverHostEvent(GADGET_REFRESH_EVENT, plan.event, (subscriber) => subscriber === key);
+        if (called > 0) await quiet();
+      }
+    }
   }
 
   /** Wait for the next render (reconcile) from any module. Returns the new ForgeDoc. */
@@ -909,6 +993,9 @@ export class SimulatorUI {
 
     this.ensureBridge();
     this.setActiveModule(moduleKey);
+    // Rendering a frame again is a reload: the subscriptions its previous
+    // tree made through events.on() are gone, as a reloaded iframe's are.
+    dropModuleEventListeners(moduleKey);
     // Stash options so `refresh()` can replay them — but strip `macroConfig`,
     // which is a one-shot per-render override and would defeat its own
     // semantics if it persisted into refresh.

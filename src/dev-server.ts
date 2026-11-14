@@ -399,15 +399,18 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       const reqModule = simulator?.getManifest?.()?.uiModules.find((m) => m.key === reqModuleKey);
       if (reqModule?.type) ctx.extension.type = reqModule.type;
       // A frame of a split module (a custom field's --view / --edit, a
-      // macro's --view / --config) reports its manifest module's key and the
-      // keys its entry point is handed; a value a frame submitted (a field
-      // value, a macro config) replaces the startup one.
+      // macro's --view / --config, a gadget's --view / --edit) reports its
+      // manifest module's key and the keys its entry point is handed; a
+      // value a frame submitted (a field value, a macro config, a gadget
+      // configuration) replaces the startup one.
       if (reqModule && simulator) {
-        const spec = hostStateOf(reqModule.type);
-        const stored = spec
-          ? simulator.ui.getHostState(reqModule.manifestKey ?? reqModule.key, spec.scope(ctx.extension))
-          : undefined;
-        restampSubModuleContext(ctx as ForgeContext, reqModule, simulator.getManifest(), stored, context.moduleKey);
+        const ui = simulator.ui;
+        const manifestKey = reqModule.manifestKey ?? reqModule.key;
+        restampSubModuleContext(
+          ctx as ForgeContext, reqModule, simulator.getManifest(),
+          (scope) => ui.getHostState(manifestKey, scope),
+          context.moduleKey,
+        );
       }
       return ctx;
     }
@@ -512,10 +515,10 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
           const spec = hostStateOf(submitModule.type);
           const manifestKey = submitModule.manifestKey ?? submitModule.key;
           if (spec && submitModule.viewMode === spec.writtenBy) {
+            // The scope (an issue, a gadget id) is read off the context the
+            // frame itself was served.
             const frameCtx = await resolveModuleContext(submitModuleKey, params?.contextOptions);
-            const value = spec.fromSubmit(params?.payload);
-            simulator.ui.setHostState(manifestKey, spec.scope(frameCtx?.extension ?? {}), value);
-            update = { manifestKey, key: spec.key, value };
+            update = simulator.ui.recordFrameSubmit(submitModule.key, params?.payload, frameCtx?.extension);
           } else if (spec && submitTree === 'macroConfig' && submitModule.inlineMacroConfig === true) {
             const value = params?.payload && typeof params.payload === 'object' ? params.payload : {};
             simulator.ui.setHostState(manifestKey, spec.scope({}), value);
@@ -559,6 +562,32 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       case 'eventEmit':
         console.log(`[dev-server] Event: ${params?.event}`, params?.payload);
         return;
+
+      // ── Dashboard refresh (gear menu on a gadget's page) ──────────────
+      // `gadget` names the gadget whose own refresh button was pressed;
+      // without it the dashboard's was. The registry plans what Jira does
+      // (reload the gadgets on default behaviour, send the event on behalf
+      // of the ones that set `refreshable: false`); every frame gets the
+      // plan and acts on its own key. docs/reference/module-types.md
+      case 'gadgetRefresh': {
+        const gadget: string | undefined = typeof params?.gadget === 'string' ? params.gadget : undefined;
+        const manifest = simulator.getManifest?.();
+        const ids = new Map<string, string>();
+        if (gadget) {
+          const manifestKey = contextModuleKey(manifest, gadget);
+          const frame = manifest?.uiModules.find((m) => (m.manifestKey ?? m.key) === manifestKey);
+          const frameCtx = frame ? await resolveModuleContext(frame.key, params?.contextOptions) : undefined;
+          const id = frameCtx?.extension?.gadget?.id;
+          if (typeof id === 'string' || typeof id === 'number') ids.set(manifestKey, String(id));
+        }
+        const plan = simulator.ui.planGadgetRefresh(gadget, (manifestKey) => ids.get(manifestKey));
+        console.log(`[dev-server] Dashboard refresh (${gadget ? `gadget "${gadget}"` : 'dashboard'}):`, plan);
+        const push = JSON.stringify({ type: 'gadgetRefresh', ...plan });
+        for (const client of clients) {
+          if (client.readyState === WebSocket.OPEN) client.send(push);
+        }
+        return plan;
+      }
 
       case 'realtimePublish': {
         const { channel, payload, global: isGlobal, moduleKey, options, contextOptions } = params;

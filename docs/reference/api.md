@@ -1140,7 +1140,7 @@ sim.ui.setFieldValue(fieldKey: string, value: unknown, issueKey?: string): void
 
 `fieldKey` is the manifest module key (`priority-score`); a `--view` / `--edit` key names the same field. Without an `issueKey` the value belongs to renders that name no issue. An explicit `context: { fieldValue }` on the render wins over the stored value. See [module contexts § Custom Fields](module-contexts.md#custom-fields) for the rest of the entry-point context.
 
-Field values and macro config live in one host-state store, keyed by manifest module key and a per-type scope (the issue key for a field, `''` for a macro). The generic accessors behind the typed ones:
+Field values, macro config and gadget configuration live in one host-state store, keyed by manifest module key and a per-type scope (the issue key for a field, `''` for a macro, the gadget id for a dashboard gadget). The generic accessors behind the typed ones:
 
 ```typescript no-check
 // The value a frame's view.submit() stored for a module and scope, as the module-type registry shapes it
@@ -1149,6 +1149,18 @@ sim.ui.setHostState(moduleKey: string, scope: string, value: unknown): void
 ```
 
 Which frame's submit writes the store, and under which extension key the value comes back, is the type's `hostState` in the [module-type registry](module-types.md#host-state).
+
+For Jira dashboard gadgets (`jira:dashboardGadget`), the dashboard's refresh buttons:
+
+```typescript no-check
+// The gadget's own refresh button (manifest key or a frame's key)
+await sim.ui.refreshGadget('stats')
+
+// The dashboard's refresh button
+await sim.ui.refreshGadget()
+```
+
+A gadget on Jira's default behaviour is reloaded: its rendered view frame is rendered again with the options it was rendered with. A gadget with `refreshable: false` in the manifest stays mounted and its `events.on('JIRA_DASHBOARD_GADGET_REFRESH', ...)` listener is called, with `{ origin: 'gadget', gadgetId }` for a gadget's button and `{ origin: 'dashboard' }` for the dashboard's; every other rendered gadget frame that was not reloaded gets the event too. The call resolves once the frames it touched have gone quiet. A key that is not a gadget throws. See [module contexts § Dashboard Gadgets](module-contexts.md#dashboard-gadgets).
 
 ---
 

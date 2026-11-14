@@ -660,6 +660,20 @@ export function onMacroConfigRender(listener: (doc: ForgeDoc) => void): () => vo
   };
 }
 
+/** Drop the event subscriptions a module's frame made (the frame is being rendered again). */
+export function dropModuleEventListeners(moduleKey: string): void {
+  headlessHost.dropEventListeners(moduleKey);
+}
+
+/** Deliver an event the host originates to the frames `audience` accepts; resolves to how many listeners ran. */
+export function deliverHostEvent(
+  event: string,
+  payload: unknown,
+  audience: (moduleKey: string | undefined) => boolean,
+): Promise<number> {
+  return headlessHost.deliverHostEvent(event, payload, audience);
+}
+
 /** Reset all UI state — marks bridge as torn down to swallow stale React effects. */
 export function resetBridge(): void {
   tornDown = true;

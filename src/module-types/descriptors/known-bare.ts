@@ -40,9 +40,6 @@ export const knownBareModuleTypes: KnownBareModuleType[] = [
   bare('global:ui', UNMODELLED, MODULES),
 
   // Entry points the sim does not model yet.
-  bare('jira:dashboardGadget',
-    'The `edit` entry point, `gadgetConfiguration`, `dashboard.id` and `gadget.id` are not modelled yet; ' +
-    'the frame gets `{ type }`.'),
   bare('dashboards:widget', 'The `edit` entry point and the widget context are not modelled; see deferred-issues.md.', MODULES),
   bare('dashboards:filter', 'The `edit` entry point and the filter context are not modelled; see deferred-issues.md.', MODULES),
   bare('action', 'A Rovo action\'s `config` entry point is registered by the parser (src/manifest.ts) and ' +

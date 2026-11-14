@@ -11,7 +11,7 @@
 
 import type { ManifestUIModule, ManifestWarning } from '../manifest.js';
 import type { EntryPointName, ModuleTypeDescriptor, RawManifestModule } from './types.js';
-import { entryPointLabel, moduleTitle } from './keys.js';
+import { entryPointLabel, moduleTitle, moduleTitleI18nKey } from './keys.js';
 
 export interface SplitResult {
   frames: ManifestUIModule[];
@@ -43,6 +43,7 @@ export function splitModule(
   const frames: ManifestUIModule[] = [];
   const warnings: ManifestWarning[] = [];
   const title = moduleTitle(mod);
+  const titleI18nKey = moduleTitleI18nKey(mod);
   const resolverFunctionKey: string | undefined = mod.resolver?.function;
   const endpointKey: string | undefined = mod.resolver?.endpoint;
   const extras = defined(descriptor.parse?.(mod) ?? {});
@@ -75,6 +76,7 @@ export function splitModule(
       key,
       ...(key !== mod.key ? { manifestKey: mod.key } : {}),
       title: role ? `${title} (${entryPointLabel(role)})` : title,
+      ...(titleI18nKey ? { titleI18nKey } : {}),
       ...(role ? { viewMode: role } : {}),
       resolverFunctionKey,
       endpointKey,

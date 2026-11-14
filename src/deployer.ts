@@ -18,6 +18,7 @@ import { interceptCjsForgeRequires } from './loader/cjs-interception.js';
 import { bundleEntries, importEntry, unsimulatedForgeImports, bundledResolverDefinitions, type BundleResult, FRONTEND_ONLY_PACKAGES } from './bundler.js';
 import { parseManifest, type ParsedManifest, type ManifestFunction, type ManifestResource, type ManifestUIModule } from './manifest.js';
 import { validateManifestFile, printManifestWarnings } from './manifest-validation.js';
+import { entryPointLabel } from './module-types/index.js';
 import {
   buildI18nBundle,
   findAuthoredLocalesDirs,
@@ -997,7 +998,8 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     for (const ui of manifest.uiModules) {
       if (!ui.titleI18nKey) continue;
       const translated = i18nBundle.info.translations[ui.titleI18nKey]?.[fallback.default];
-      if (translated) ui.title = translated;
+      // A frame of a split module keeps its entry-point suffix: "Stats (Edit)".
+      if (translated) ui.title = ui.viewMode ? `${translated} (${entryPointLabel(ui.viewMode)})` : translated;
     }
   }
 

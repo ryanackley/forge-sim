@@ -266,6 +266,9 @@ export interface ManifestUIModule {
   // ── Macro Properties ──
   /** For macro modules: true if the manifest uses simple/inline config (config: true or config: {} without resource) */
   inlineMacroConfig?: boolean;
+  // ── Dashboard Gadget Properties ──
+  /** `refreshable: false`: the app handles refreshes itself (JIRA_DASHBOARD_GADGET_REFRESH); unset is Jira's default reload. */
+  refreshable?: boolean;
 }
 
 /** Module types where `icon` is required per the Forge manifest schema */

@@ -324,3 +324,33 @@ and `contextConfig` on `jira:customFieldType`. Each sits in `known-bare.ts` or
 semantics from its reference page. A fix for any of them is a descriptor (entry point, `describe`
 keys, `hostState`) plus a test; the gadget's is the next one planned.
 
+**Update 2026-11-14:** `jira:dashboardGadget` has a descriptor now
+(`src/module-types/descriptors/gadget.ts`): the `edit` entry point, `gadgetConfiguration`,
+`dashboard.id`, `gadget.id` and the refresh. The other entries stand.
+
+## Dashboard gadgets: no auto-refresh timer, no `extension.location`, guesses where the page is silent
+
+The gadget descriptor (`src/module-types/descriptors/gadget.ts`) stores the `refresh` field an
+edit view submits ("the automatic refresh interval (in minutes)") but nothing runs off it: a
+refresh happens when a test calls `sim.ui.refreshGadget()` or a developer presses the button in
+the dev gear menu. Left because a timer measured in minutes is useless headless and a dev-only
+timer needs a decision on whether it follows the stored value live. A fix must decide where the
+timer lives (the combined dev page is the natural owner), and whether headless exposes the
+interval or a fake clock.
+
+`extension.location` ("the full URL of the host page where this module is displayed") is on the
+gadget's extension context table and on most other module pages; no module type gets it in the
+sim. A fix must decide the simulated host URL per placement (the site URL plus a product path),
+and belongs in the context builder for every type, not in one descriptor.
+
+Three behaviours are the sim's choice because the reference page says nothing: an unconfigured
+gadget sees `gadgetConfiguration: {}`; `refresh` stays inside the stored configuration; a
+`refresh` that is not a positive integer is stored with a warning, and a submit that is not an
+object stores `{}` with a warning. Each should be checked against a real Jira dashboard and the
+descriptor corrected. Also unverified: whether the view frame's `extension.entryPoint` is absent
+(as the dashboard widget page says of its successor module) or `'view'`.
+
+Dev-only gaps: a Custom UI gadget without an edit view is served as the app's own page with no
+gear menu, so it has no refresh button; a "Refresh dashboard" press reaches only the gadget
+frames open in some browser tab. No MCP tool presses the buttons; `forge_ui_render` and
+`forge_ui_interact` reach the edit view and its submit.

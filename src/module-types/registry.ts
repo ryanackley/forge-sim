@@ -17,6 +17,7 @@ import type {
 } from './types.js';
 import { customFieldDescriptors } from './descriptors/custom-field.js';
 import { macroDescriptor } from './descriptors/macro.js';
+import { gadgetDescriptor } from './descriptors/gadget.js';
 import { workflowDescriptors } from './descriptors/workflow.js';
 import { placementDescriptors } from './descriptors/placements.js';
 import { knownBareModuleTypes } from './descriptors/known-bare.js';
@@ -24,6 +25,7 @@ import { knownBareModuleTypes } from './descriptors/known-bare.js';
 export const MODULE_TYPE_DESCRIPTORS: readonly ModuleTypeDescriptor[] = Object.freeze([
   ...customFieldDescriptors,
   macroDescriptor,
+  gadgetDescriptor,
   ...workflowDescriptors,
   ...placementDescriptors,
 ]);
@@ -93,6 +95,30 @@ export function describeFrame(
     ...input,
     entryPoint: input.entryPoint ?? frameEntryPoint(descriptor, input.module),
   });
+}
+
+/**
+ * `describeFrame` with the host-state value read for the frame's scope.
+ * The scope is computed from the extension as it stands once the type's own
+ * defaults are in (caller keys still winning), so a scope key the type
+ * defaults itself (a gadget's id) names the same instance on a render and
+ * on the submit that follows it. `read` is the host's store; without one, or
+ * for a type that persists nothing, this is `describeFrame`.
+ */
+export function describeFrameWithState(
+  type: string | undefined,
+  input: Omit<FrameInput, 'entryPoint' | 'stored'> & { entryPoint?: EntryPointName },
+  read: ((scope: string) => unknown) | undefined,
+): Record<string, unknown> {
+  const defaults = describeFrame(type, input);
+  const spec = hostStateOf(type);
+  if (!spec || !read) return defaults;
+  const settled: Record<string, unknown> = { ...input.extension };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (settled[key] === undefined) settled[key] = value;
+  }
+  const stored = read(spec.scope(settled));
+  return stored === undefined ? defaults : describeFrame(type, { ...input, stored });
 }
 
 /** The `forge-sim dev` flag that hydrates a placement, for the startup hint. */

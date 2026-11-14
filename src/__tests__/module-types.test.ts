@@ -181,7 +181,7 @@ ${APP}`);
     // A value the startup context carried for this field stays.
     expect(ctx.extension.fieldValue).toBe(5);
     // A stored value replaces it.
-    restampSubModuleContext(ctx, mod('alpha--view'), manifest, 11);
+    restampSubModuleContext(ctx, mod('alpha--view'), manifest, () => 11);
     expect(ctx.extension.fieldValue).toBe(11);
     expect(ctx.extension.entryPoint).toBe('view');
   });

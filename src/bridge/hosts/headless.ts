@@ -49,6 +49,18 @@ export interface HeadlessHostDeps {
 export interface HeadlessHost extends BridgeHost {
   /** Drop same-frame event subscriptions between renders. */
   reset(): void;
+  /**
+   * Drop the subscriptions a module's frame made: a frame that is rendered
+   * again is a reload, and a reloaded frame's listeners are gone.
+   */
+  dropEventListeners(moduleKey: string): void;
+  /**
+   * Deliver an event the HOST originates (Jira's dashboard refresh) to the
+   * listeners of the frames `audience` accepts, each inside its module's
+   * scope so the re-render it causes is filed under that module. Resolves
+   * to the number of listeners called.
+   */
+  deliverHostEvent(event: string, payload: unknown, audience: (moduleKey: string | undefined) => boolean): Promise<number>;
 }
 
 const NEVER = new Promise<never>(() => {});
@@ -133,12 +145,33 @@ export function createHeadlessHost(deps: HeadlessHostDeps): HeadlessHost {
    * is real: emitEvent dispatches to it, so an app that talks to itself
    * through the events API behaves as it would in a browser.
    */
-  const eventListeners = new Map<string, Set<(payload?: unknown) => unknown>>();
+  interface EventListener { callback: (payload?: unknown) => unknown; moduleKey: string | undefined }
+  const eventListeners = new Map<string, Set<EventListener>>();
   const eventKey = (event: string, isPublic: boolean) => (isPublic ? `public:${event}` : event);
 
   return {
     reset() {
       eventListeners.clear();
+    },
+    dropEventListeners(moduleKey) {
+      for (const subs of eventListeners.values()) {
+        for (const sub of subs) {
+          if (sub.moduleKey === moduleKey) subs.delete(sub);
+        }
+      }
+    },
+    async deliverHostEvent(event, payload, audience) {
+      const subs = eventListeners.get(eventKey(event, false));
+      if (!subs) return 0;
+      let called = 0;
+      for (const sub of [...subs]) {
+        if (!audience(sub.moduleKey)) continue;
+        called++;
+        try { await boundToModule(sub.callback, sub.moduleKey)(payload); } catch (err) {
+          console.error('[forge-sim bridge] Event handler error:', err);
+        }
+      }
+      return called;
     },
 
     // ── Reconciler ─────────────────────────────────────────────────────
@@ -251,8 +284,8 @@ export function createHeadlessHost(deps: HeadlessHostDeps): HeadlessHost {
     async emitEvent(event, payload, isPublic) {
       const subs = eventListeners.get(eventKey(event, isPublic));
       if (!subs) return;
-      for (const cb of subs) {
-        try { await cb(payload); } catch (err) {
+      for (const sub of [...subs]) {
+        try { await sub.callback(payload); } catch (err) {
           console.error('[forge-sim bridge] Event handler error:', err);
         }
       }
@@ -263,8 +296,11 @@ export function createHeadlessHost(deps: HeadlessHostDeps): HeadlessHost {
       }
       const key = eventKey(event, isPublic);
       if (!eventListeners.has(key)) eventListeners.set(key, new Set());
-      eventListeners.get(key)!.add(callback);
-      return { unsubscribe: () => { eventListeners.get(key)?.delete(callback); } };
+      // Tagged with the frame that subscribed, so a reload of that frame
+      // drops it and a host event can pick its audience.
+      const sub: EventListener = { callback, moduleKey: activeModuleKey() };
+      eventListeners.get(key)!.add(sub);
+      return { unsubscribe: () => { eventListeners.get(key)?.delete(sub); } };
     },
 
     // ── Realtime ───────────────────────────────────────────────────────

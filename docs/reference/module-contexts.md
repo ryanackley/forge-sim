@@ -172,16 +172,15 @@ Passing `spaceKey` substitutes your key (no API fetch for space-only hydration).
 
 ### Everything else
 
-`jira:globalPage`, `jira:adminPage`, `confluence:globalPage`, `confluence:globalSettings`, `confluence:homepageFeed`, dashboard gadgets, JSM modules, Bitbucket modules, Compass modules, commands, Rovo actions: all get the common context plus bare `extension: { type }`.
+`jira:globalPage`, `jira:adminPage`, `confluence:globalPage`, `confluence:globalSettings`, `confluence:homepageFeed`, dashboards widgets, JSM modules, Bitbucket modules, Compass modules, commands, Rovo actions: all get the common context plus bare `extension: { type }`.
 
-That's correct for the global/admin pages (the real platform sends no extra context there either). For the rest, the real platform sends richer shapes (`gadgetConfiguration`, `portal.id`, `repository.uuid`, …) that forge-sim doesn't fabricate; check the [Atlassian module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/) for the shape your module expects, then inject it:
+That's correct for the global/admin pages (the real platform sends no extra context there either). For the rest, the real platform sends richer shapes (`portal.id`, `repository.uuid`, …) that forge-sim doesn't fabricate; check the [Atlassian module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/) for the shape your module expects, then inject it:
 
 ```ts
-await sim.ui.render('my-gadget', {
+await sim.ui.render('my-portal-footer', {
   extension: {
-    gadgetConfiguration: { jql: 'project = PROJ' },
-    dashboard: { id: '10100' },
-    gadget: { id: '10200' },
+    portal: { id: 5 },
+    request: { typeId: 12 },
   },
 });
 ```
@@ -319,6 +318,30 @@ modules:
   them as a generic viewSubmit).
 - The picker shows the macro as a flat row with an "inline macro config" hint;
   no separate URLs for the trees; they live together at `/module/<key>/`.
+
+---
+
+## Dashboard Gadgets
+
+**Applies to:** `jira:dashboardGadget`
+
+A gadget's own `resource` is its view and `edit.resource` its edit view. With an edit view forge-sim addresses the two as `<key>--view` and `<key>--edit` (they may name the same resource); without one the gadget keeps its flat key. Each frame gets what Jira hands a gadget ([module reference, "Extension context"](https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-dashboard-gadget/)):
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `moduleKey` (top level) | `<key>` | The manifest module's key in both frames. |
+| `extension.entryPoint` | `edit` on the edit frame, absent on the view | What the reference page's `context.extension.entryPoint === 'edit' ? <Edit/> : <View/>` branches on. |
+| `extension.dashboard.id` | `10000` | One simulated dashboard. |
+| `extension.gadget.id` | five digits hashed from the key | Stable per gadget: the same on every channel and across restarts. |
+| `extension.gadgetConfiguration` | `{}` | What the edit frame submitted for this gadget id, when there is something. |
+
+Every key can be set through `context`, and an explicit value wins: `sim.ui.render('stats--view', { context: { gadgetConfiguration: { jql: 'project = PROJ' } } })`. A different `context: { gadget: { id } }` is a different gadget instance with its own configuration.
+
+**Configuration.** The edit frame's `view.submit({ ...fields, refresh: 15 })` is the host storing the fields as the gadget's configuration: the next render of either frame reports them as `gadgetConfiguration`, headless, over MCP and under `forge-sim dev` alike. `sim.ui.getHostState('<key>', gadgetId)` / `sim.ui.setHostState('<key>', gadgetId, value)` read and seed it. `refresh` is stored with the rest; a value that is not a positive integer draws a warning, and no timer runs off it. A view frame's submit stays an event.
+
+**Refresh.** `await sim.ui.refreshGadget('<key>')` presses the gadget's own refresh button and `await sim.ui.refreshGadget()` the dashboard's ([API](api.md#simui--ui-rendering)). A gadget on Jira's default behaviour is rendered again with a fresh context. A gadget whose manifest sets `refreshable: false` stays mounted and receives `JIRA_DASHBOARD_GADGET_REFRESH` through `events.on()`, with `{ origin: 'gadget', gadgetId }` or `{ origin: 'dashboard' }`; so does every other rendered gadget frame that was not reloaded. Under `forge-sim dev` the same two buttons are in the gear menu on the gadget's page. The rules are in [module types](./module-types.md#dashboard-gadgets).
+
+Not modelled: `extension.location`, the auto-refresh timer, and what Jira shows an unconfigured gadget (the sim hands it `{}`); see `deferred-issues.md`.
 
 ---
 

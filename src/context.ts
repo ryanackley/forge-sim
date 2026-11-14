@@ -41,8 +41,8 @@ import {
   moduleTypeDescriptor,
   placementOf,
   describeFrame,
+  describeFrameWithState,
   contextFlagForPlacement,
-  type EntryPointName,
 } from './module-types/index.js';
 // The custom field helpers kept their import path when they moved into the
 // registry (src/module-types/descriptors/custom-field.ts).
@@ -242,11 +242,7 @@ function applyFrameDefaults(
   environmentId: string,
   stored?: (scope: string) => unknown,
 ): void {
-  const descriptor = moduleTypeDescriptor(moduleType);
-  if (!descriptor?.describe) return;
-  const spec = descriptor.hostState;
-  const storedValue = spec && stored ? stored(spec.scope(extension)) : undefined;
-  const keys = describeFrame(moduleType, { module, moduleKey, manifest, environmentId, extension, stored: storedValue });
+  const keys = describeFrameWithState(moduleType, { module, moduleKey, manifest, environmentId, extension }, stored);
   for (const [key, value] of Object.entries(keys)) {
     if (extension[key] === undefined) extension[key] = value;
   }
@@ -258,9 +254,11 @@ function applyFrameDefaults(
  * built for (`builtFor`, the context's own key by default), only the keys
  * that differ between the module's entry points are replaced (a custom
  * field's `entryPoint`, `renderContext`, `experience`) and the rest kept;
- * for a frame of another module every key its `describe` owns is replaced,
- * so the first module's field id or value never reaches the second. A
- * `storedValue` replaces the frame's host-state key either way.
+ * for a frame of another module every key its `describe` owns is replaced
+ * and every key the first module's `describe` owned is dropped, so one
+ * module's field id, value or entry point never reaches another. Then the
+ * value `stored` holds for the frame's scope, if any, replaces the frame's
+ * host-state key; the scope is read off the restamped extension.
  * `forge-sim dev` uses this when a frame asks for a module the startup
  * context was not built for.
  */
@@ -268,32 +266,42 @@ export function restampSubModuleContext(
   ctx: ForgeContext,
   mod: ManifestUIModule,
   manifest: ParsedManifest | null | undefined,
-  storedValue?: unknown,
+  stored?: (scope: string) => unknown,
   builtFor: string = ctx.moduleKey,
 ): void {
   const manifestKey = mod.manifestKey ?? mod.key;
   ctx.moduleKey = manifestKey;
-  const descriptor = moduleTypeDescriptor(mod.type);
-  if (!descriptor?.describe) return;
   const extension = ctx.extension as Record<string, any>;
-  const describe = (frame: ManifestUIModule | undefined, entryPoint?: EntryPointName) =>
-    describeFrame(mod.type, { module: frame, moduleKey: manifestKey, entryPoint, manifest, environmentId: ctx.environmentId, extension, stored: storedValue });
+  const framesOf = (key: string) => manifest?.uiModules.filter((m) => (m.manifestKey ?? m.key) === key) ?? [];
+  const describe = (frame: ManifestUIModule, storedValue?: unknown) =>
+    describeFrame(frame.type, {
+      module: frame, moduleKey: frame.manifestKey ?? frame.key, manifest,
+      environmentId: ctx.environmentId, extension, stored: storedValue,
+    });
+
   const fresh = describe(mod);
   const replace = new Set<string>();
-  if (builtFor === manifestKey) {
-    const siblings = manifest?.uiModules.filter((m) => m !== mod && (m.manifestKey ?? m.key) === manifestKey) ?? [];
-    for (const sibling of siblings) {
-      const other = describe(sibling);
-      for (const key of Object.keys(fresh)) {
-        if (JSON.stringify(other[key]) !== JSON.stringify(fresh[key])) replace.add(key);
-      }
+  const drop = new Set<string>();
+  const sameModule = builtFor === manifestKey;
+  for (const other of framesOf(builtFor)) {
+    if (other === mod) continue;
+    const theirs = describe(other);
+    for (const key of Object.keys(theirs)) {
+      if (!(key in fresh)) drop.add(key);
+      else if (!sameModule || JSON.stringify(theirs[key]) !== JSON.stringify(fresh[key])) replace.add(key);
     }
-    if (storedValue !== undefined && descriptor.hostState) replace.add(descriptor.hostState.key);
-  } else {
-    for (const key of Object.keys(fresh)) replace.add(key);
   }
+  if (!sameModule) for (const key of Object.keys(fresh)) replace.add(key);
+
+  for (const key of drop) delete extension[key];
   for (const key of Object.keys(fresh)) {
     if (replace.has(key) || extension[key] === undefined) extension[key] = fresh[key];
+  }
+
+  const spec = moduleTypeDescriptor(mod.type)?.hostState;
+  if (spec && stored) {
+    const storedValue = stored(spec.scope(extension));
+    if (storedValue !== undefined) extension[spec.key] = describe(mod, storedValue)[spec.key];
   }
 }
 

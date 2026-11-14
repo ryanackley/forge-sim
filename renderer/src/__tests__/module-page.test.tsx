@@ -169,4 +169,43 @@ describe('ForgeSimModulePage — nested-surface parent page', () => {
     expect(iframeForLabel('Config').style.display).toBe('none');
     expect(screen.getByRole('button', { name: 'View' }).getAttribute('aria-pressed')).toBe('true');
   });
+
+  it('a dashboard gadget\'s gear presses the gadget\'s refresh button or the dashboard\'s', async () => {
+    const rpc = vi.spyOn(bridgeShim, 'rpc').mockResolvedValue({} as any);
+    await renderMacroPage({
+      baseKey: 'stats',
+      title: 'Stats',
+      badge: 'Dashboard Gadget',
+      submitMode: 'edit',
+      moduleType: 'jira:dashboardGadget',
+      modes: [
+        { mode: 'view', label: 'View' },
+        { mode: 'edit', label: 'Edit' },
+      ],
+      wsPort: 4000,
+    });
+    await act(async () => {
+      fireEvent.click(document.querySelector('[aria-label="forge-sim settings"]')!);
+    });
+    expect(document.querySelector('[data-forge-sim-dashboard-refresh]')).not.toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh gadget' }));
+    });
+    expect(rpc).toHaveBeenCalledWith('gadgetRefresh', { gadget: 'stats' });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh dashboard' }));
+    });
+    expect(rpc).toHaveBeenCalledWith('gadgetRefresh', {});
+  });
+
+  it('other module types get no refresh buttons', async () => {
+    await renderMacroPage({ ...macroProps, moduleType: 'macro' });
+    await act(async () => {
+      fireEvent.click(document.querySelector('[aria-label="forge-sim settings"]')!);
+    });
+    expect(document.querySelector('[data-forge-sim-dashboard-refresh]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Refresh gadget' })).toBeNull();
+  });
 });

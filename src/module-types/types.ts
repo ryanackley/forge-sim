@@ -81,10 +81,20 @@ export interface HostStateSpec {
   key: string;
   /** The entry point whose submit is a store write; other submits stay events. */
   writtenBy: EntryPointName;
-  /** The instance a value belongs to, from the frame's extension (an issue key, a gadget id). */
+  /**
+   * The instance a value belongs to, from the frame's extension (an issue
+   * key, a gadget id). It is given the extension with the type's own
+   * `describe` defaults already in, so a scope key the type defaults itself
+   * names the same instance on a render and on the submit that follows.
+   */
   scope: (extension: Record<string, unknown>) => string;
   /** The submitted payload to the stored value. */
   fromSubmit: (payload: unknown) => unknown;
+  /**
+   * A warning about a payload the platform documents limits for, or null.
+   * The submit is stored either way; the host logs the warning.
+   */
+  check?: (payload: unknown) => string | null;
 }
 
 export interface ModuleTypeDescriptor {

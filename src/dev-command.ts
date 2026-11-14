@@ -575,6 +575,7 @@ export function generateModulePageEntry(
     title: group.title,
     badge: group.badge,
     submitMode: group.submitMode,
+    moduleType: group.type,
     modes: group.modes,
     wsPort,
     // The renderer's prop for the data-type lozenge (ForgeSimModulePage).
@@ -864,7 +865,7 @@ export function generateModulePickerHtml(modules: DetectedModule[]): string {
   }).join('');
 
   // One row per combined page, badged by family.
-  const BADGE_COLORS: Record<string, string> = { 'Custom Field': '#6554C0', Macro: '#36B37E' };
+  const BADGE_COLORS: Record<string, string> = { 'Custom Field': '#6554C0', Macro: '#36B37E', 'Dashboard Gadget': '#0065FF' };
   const groupRows = groups.map((group) => {
     const color = BADGE_COLORS[group.badge] ?? (group.badge.startsWith('Workflow') ? '#FF5630' : '#505F79');
     const badge = `<span style="background:${color};color:#fff;padding:2px 8px;border-radius:3px;font-size:12px">${group.badge}</span>`;

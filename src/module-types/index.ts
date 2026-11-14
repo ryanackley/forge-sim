@@ -26,11 +26,20 @@ export {
   frameSuffix,
   frameEntryPoint,
   describeFrame,
+  describeFrameWithState,
   contextFlagForPlacement,
 } from './registry.js';
 export { splitModule, type SplitResult } from './split.js';
 export { HostStateStore, recordSubmit } from './host-state.js';
-export { contextModuleKey, appUuid, moduleTitle, entryPointLabel } from './keys.js';
+export { contextModuleKey, appUuid, moduleTitle, moduleTitleI18nKey, entryPointLabel } from './keys.js';
+export {
+  GADGET_MODULE_TYPE,
+  GADGET_REFRESH_EVENT,
+  SIM_DASHBOARD_ID,
+  gadgetId,
+  planGadgetRefresh,
+  type GadgetRefreshPlan,
+} from './descriptors/gadget.js';
 export {
   customFieldId,
   customFieldTypeAri,

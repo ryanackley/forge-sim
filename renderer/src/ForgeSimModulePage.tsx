@@ -1,7 +1,7 @@
 /**
  * ForgeSimModulePage — the top-level parent page for NESTED dev surfaces
- * (Confluence macros, Jira custom fields, workflow validators / conditions /
- * post-functions).
+ * (Confluence macros, Jira custom fields, dashboard gadgets with an edit
+ * view, workflow validators / conditions / post-functions).
  *
  * Background: standard surfaces (jira:issuePanel, jira:globalPage, ...) render
  * ForgeSimShell as the top-level document, so its fixed gear popover + render
@@ -73,6 +73,8 @@ export interface ForgeSimModulePageProps {
   badge: string;
   /** The mode whose frame receives the Save submit; null → no Save. */
   submitMode: string | null;
+  /** The manifest module type, shown in the gear; a dashboard gadget's also gets the refresh buttons there. */
+  moduleType?: string;
   /** Ordered modes; modes[0] loads immediately, the rest are deferred. */
   modes: ModulePageMode[];
   /** Dev-server WS port for macro/customField reload-on-update. */
@@ -139,6 +141,7 @@ function ModulePageInner({
   title,
   badge,
   submitMode,
+  moduleType,
   modes,
   wsPort,
   fieldType,
@@ -525,7 +528,7 @@ function ModulePageInner({
       {/* Top-level fixed dev chrome — pins to the real browser viewport. */}
       <GearPopover
         pref={pref}
-        moduleType={undefined}
+        moduleType={moduleType}
         colorMode={colorMode}
         resolvedColorMode={resolvedColorMode}
         switcher={switcher}
@@ -533,6 +536,13 @@ function ModulePageInner({
         onColorModeChange={handleColorModeChange}
         onSearchUsers={handleSearchUsers}
         onActingUserChange={handleActingUserChange}
+        onDashboardRefresh={moduleType === 'jira:dashboardGadget'
+          ? (origin) => {
+              // The dev server plans the refresh; the content frames act on
+              // it through their own bridges (reload, or the event).
+              rpc('gadgetRefresh', origin === 'gadget' ? { gadget: baseKey } : {}).catch(() => {});
+            }
+          : undefined}
       />
 
       <div

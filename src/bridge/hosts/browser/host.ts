@@ -87,6 +87,21 @@ export function createBrowserHost(options: BrowserHostOptions): BridgeHost {
     dispatchLocal(data.eventName, data.payload, !!data.isPublic);
   });
 
+  // Jira's dashboard refresh, pressed in the dev chrome. The server plans it
+  // from the manifest (src/module-types/descriptors/gadget.ts): the view
+  // frames of gadgets on default behaviour reload, and the gadget frames
+  // that stay mounted get JIRA_DASHBOARD_GADGET_REFRESH from the host.
+  transport.onPush((msg) => {
+    if (msg?.type !== 'gadgetRefresh') return;
+    const key = getModuleKey();
+    if (!key) return;
+    if (Array.isArray(msg.reload) && msg.reload.includes(key)) {
+      window.location.reload();
+    } else if (msg.event && Array.isArray(msg.audience) && msg.audience.includes(key)) {
+      dispatchLocal('JIRA_DASHBOARD_GADGET_REFRESH', msg.event, false);
+    }
+  });
+
   // Host theme. context.theme is built by the dev server from the color
   // mode this frame reports with every getContext (theme.ts says where it
   // comes from). When that mode changes the context is fetched again and,

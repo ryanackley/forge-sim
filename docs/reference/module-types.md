@@ -41,6 +41,7 @@ interface ModuleTypeDescriptor {
     writtenBy: EntryPointName;           // 'edit' | 'config'
     scope: (extension) => string;        // the issue key, the gadget id, ''
     fromSubmit: (payload) => unknown;    // identity, or the `config` unwrap
+    check?: (payload) => string | null;  // a warning about a payload the docs limit
   };
 }
 ```
@@ -57,23 +58,23 @@ The types are in `src/module-types/types.ts`. Three fields are plain data, the r
 
 **`placement`** names the hydration group and replaces the module-type sets the context builder used to keep. It decides three things: which canned default a render with no options gets (project types get the `SIM` project, space types the `SIM` space); whether a loose `issueKey` inside the `context` option smart-maps to the issue hydrator; and which `forge-sim dev` flag the startup hint suggests. The explicit shortcut keys (`issueKey`, `contentId`, `projectKey`, `spaceKey`) keep working on every type regardless of placement, as [module contexts](./module-contexts.md) promises. The hydrators themselves stay as code in `src/context.ts`, selected by placement name.
 
-**`main`** describes the module's own top-level `resource`, when it is a frame. `role` is what the frame reports as its entry point. `suffix` is the addressing suffix the main frame takes once the module is split into several frames, or `null` to keep the manifest key for it. A macro's main resource is its view and becomes `<key>--view` when a config resource is present. Custom fields and workflow rules have no main resource.
+**`main`** describes the module's own top-level `resource`, when it is a frame. `role` is what the frame reports as its entry point. `suffix` is the addressing suffix the main frame takes once the module is split into several frames, or `null` to keep the manifest key for it. A macro's main resource is its view and becomes `<key>--view` when a config resource is present; a dashboard gadget's does the same when `edit.resource` is present. Custom fields and workflow rules have no main resource.
 
 **`entryPoints`** lists the nested entry points in declaration order, and that order is the tab order on the combined dev page. For each one the parser reads the nested object at `path`, registers a frame keyed manifest key plus `suffix`, carries `resource`, `render` and `experience` from the nested object (falling back to the module's `render`), and stamps the manifest key and the entry point name onto it. `when` returns a warning when the entry point must not be registered even though the manifest names a resource for it: the read-only custom field rule lives there. `fallbackToModuleResource` lets a legacy top-level `resource` serve the entry point when the nested object names none.
 
 **`omittedEntryPoints`** names entry points the schema declares for the type that the sim does not model yet, each with a reason. The contract test requires every schema entry point of a described type to be in `entryPoints` or here.
 
-**`parse`** copies the type-specific manifest flags the other hooks need onto every frame of the module: a field's data type and `readOnly`, a macro's inline-config marker. It is the only place the parser learns anything about a type beyond its entry points. Function registration (a field's value function, a workflow rule's function) stays in the parser, because function kinds are the function registry's business.
+**`parse`** copies the type-specific manifest flags the other hooks need onto every frame of the module: a field's data type and `readOnly`, a macro's inline-config marker, a gadget's `refreshable: false`. It is the only place the parser learns anything about a type beyond its entry points. Function registration (a field's value function, a workflow rule's function) stays in the parser, because function kinds are the function registry's business.
 
-**`lint`** returns parse-time advisories about the module's entry points: a custom field resource with no `experience` list, a macro using inline config.
+**`lint`** returns parse-time advisories about the module's entry points: a custom field resource with no `experience` list, a macro using inline config, a gadget in the UI Kit 1 `function:` shape.
 
 **`describe`** fills the keys the platform hands a frame, for keys still unset. The context builder calls it last, after placement, loose context fields and canonical promotion, and applies the result with caller-wins semantics, so an explicit `context: { fieldValue: 87 }` still beats it. It must be pure and deterministic: ids derive from the manifest key by hash, never from the clock. It returns only the keys it sets, which is what lets the dev server re-describe a frame (below). Its input, `FrameInput`, carries the sub-module, the reported module key, the entry point, the manifest, the environment id, the extension so far, and the stored host-state value for the frame's scope.
 
-**`hostState`** says what a frame's `view.submit()` persists and how the next render reads it back. `key` is where the value reappears in the extension. `writtenBy` names the entry point whose submit is a store write; a submit from any other frame stays an event. `scope` turns the frame's extension into the instance the value belongs to: the issue key for a field, `''` for a macro, since macro instances are not modelled. `fromSubmit` maps the submitted payload to the stored value: identity for a field, the `config` unwrap for a macro's `view.submit({ config, body, keepEditing })`.
+**`hostState`** says what a frame's `view.submit()` persists and how the next render reads it back. `key` is where the value reappears in the extension. `writtenBy` names the entry point whose submit is a store write; a submit from any other frame stays an event. `scope` turns the frame's extension into the instance the value belongs to: the issue key for a field, the gadget id for a gadget, `''` for a macro, since macro instances are not modelled. It is given the extension with the type's own `describe` defaults already in (`describeFrameWithState()` in `registry.ts`), so a scope key the type defaults itself, like a gadget's id, names the same instance on a render and on the submit that follows. `fromSubmit` maps the submitted payload to the stored value: identity for a field, the `config` unwrap for a macro's `view.submit({ config, body, keepEditing })`, the submitted fields for a gadget. `check` returns a warning about a payload the reference page documents limits for (a gadget's `refresh` must be a positive integer); the submit is stored either way and the host logs the warning.
 
 ### Known-bare types
 
-`src/module-types/descriptors/known-bare.ts` lists the UI module types that render with `extension: { type }` only, each with a reason: the pages the platform hands nothing extra, the background scripts that share their host module's context, and the types whose documented extension data is not modelled yet (dashboard gadgets, JSM portal modules, Bitbucket and Compass modules, among others). A frame of a known-bare type gets what [Everything else](./module-contexts.md#everything-else) describes; inject the documented shape through the `extension` render option.
+`src/module-types/descriptors/known-bare.ts` lists the UI module types that render with `extension: { type }` only, each with a reason: the pages the platform hands nothing extra, the background scripts that share their host module's context, and the types whose documented extension data is not modelled yet (dashboards widgets, JSM portal modules, Bitbucket and Compass modules, among others). A frame of a known-bare type gets what [Everything else](./module-contexts.md#everything-else) describes; inject the documented shape through the `extension` render option.
 
 ---
 
@@ -83,10 +84,10 @@ The types are in `src/module-types/types.ts`. Three fields are plain data, the r
 | --- | --- |
 | `src/manifest.ts` (parser) | `splitModule()` turns a module whose type has `main` or `entryPoints` into frames and warnings; the parser pushes them and registers the module's functions. Types without either go through the generic branch unchanged. |
 | `src/context.ts` (context builder) | `placement` picks the hydrator, the canned default and the `context: { issueKey }` smart mapping; `describe` fills the frame's keys in step 4 of the merge order, reading the stored host-state value through `sim.ui.getHostState()`. `restampSubModuleContext()` re-describes a built context for another frame. |
-| `src/ui/simulator-ui.ts` (headless host) | One `HostStateStore` for every kind. A frame's `view.submit()` goes through `recordSubmit()`, which consults `hostState`; `setFieldValue` / `getFieldValue` and `setMacroConfig` / `getMacroConfig` are typed wrappers over `setHostState` / `getHostState`. |
-| `src/dev-server.ts` | `getContext` restamps the startup context for the requested frame with the stored host-state value; `viewSubmit` writes the same store through `hostState` and broadcasts `hostStateUpdate { moduleKey, key, value }` to the pages showing the module. |
+| `src/ui/simulator-ui.ts` (headless host) | One `HostStateStore` for every kind. A frame's `view.submit()` goes through `recordSubmit()`, which consults `hostState`; `setFieldValue` / `getFieldValue` and `setMacroConfig` / `getMacroConfig` are typed wrappers over `setHostState` / `getHostState`. `refreshGadget()` runs the gadget descriptor's refresh plan. |
+| `src/dev-server.ts` | `getContext` restamps the startup context for the requested frame with the stored host-state value; `viewSubmit` writes the same store through `sim.ui.recordFrameSubmit()` and broadcasts `hostStateUpdate { moduleKey, key, value }` to the pages showing the module; `gadgetRefresh` pushes the refresh plan to every frame. |
 | `src/dev-command.ts` | `computeModulePageGroups()` collapses a split module's frames into one combined page: the badge is `label`, the tab order is `frameOrder()`, and the Save button drives the frame `hostState.writtenBy` names. |
-| `renderer/src/ForgeSimModulePage.tsx` | Takes `badge` and `submitMode` as props and reloads the view on `hostStateUpdate`; only the colours live there. |
+| `renderer/src/ForgeSimModulePage.tsx` | Takes `badge`, `submitMode` and `moduleType` as props and reloads the view on `hostStateUpdate`; only the colours live there. |
 
 Addressing keys are unchanged: a frame is rendered, served and named over MCP by its suffixed key (`priority-score--edit`), and reports the manifest key as `context.moduleKey`.
 
@@ -101,7 +102,7 @@ Addressing keys are unchanged: a frame is rendered, served and named over MCP by
 3. Emit one frame per present entry point, keyed manifest key plus suffix, with `manifestKey`, `viewMode`, `resource`, `render`, `experience`, `icon` (the entry point's, else the module's) and the `parse` flags.
 4. Append the `lint` warnings.
 
-Frame titles are the module's title plus ` (View)`, ` (Edit)`, ` (Config)`, ` (Create)`.
+Frame titles are the module's title plus ` (View)`, ` (Edit)`, ` (Config)`, ` (Create)`. A `title: { i18n }` keeps its translation key on every frame, and the deployer resolves it to the default locale's value with the suffix kept.
 
 ---
 
@@ -117,16 +118,16 @@ sim.ui.setFieldValue(fieldKey, value, issueKey?)
 sim.ui.getMacroConfig(moduleKey)             // a macro's saved configuration
 sim.ui.setMacroConfig(moduleKey, values)
 sim.ui.getHostState(moduleKey, scope = '')   // the generic form, for any type
-sim.ui.setHostState(moduleKey, scope, value)
+sim.ui.setHostState(moduleKey, scope, value) // a gadget's configuration: scope is its gadget id
 ```
 
-Precedence on a render is the same for every kind: an explicit key in the `context` option, then the stored value, then the type's default (a data-typed sample for a field, `{}` for a macro). A macro's `macroConfig` render option is a one-shot override above all three. Values are not persisted across restarts; `sim.ui.reset()` clears them.
+Precedence on a render is the same for every kind: an explicit key in the `context` option, then the stored value, then the type's default (a data-typed sample for a field, `{}` for a macro or a gadget). A macro's `macroConfig` render option is a one-shot override above all three. Values are not persisted across restarts; `sim.ui.reset()` clears them.
 
 ---
 
 ## Re-describing a frame under `forge-sim dev`
 
-The dev server builds one startup context for the primary module and serves every frame from it. `restampSubModuleContext(ctx, module, manifest, stored?, builtFor?)` makes that context describe another frame. For a frame of the module the context was built for, only the keys that differ between the module's entry points are replaced (a custom field's `entryPoint`, `renderContext`, `experience`), computed by describing the sibling frames and comparing, and the rest is kept, so a `--context` value the developer passed survives. For a frame of another module, every key its `describe` owns is replaced, so the first module's field id or sample value never reaches the second. A stored host-state value replaces the frame's host-state key either way. The cloned placement (the issue, the content) still comes from the startup context; see [module contexts](./module-contexts.md#cli-hydration-flags).
+The dev server builds one startup context for the primary module and serves every frame from it. `restampSubModuleContext(ctx, module, manifest, stored?, builtFor?)` makes that context describe another frame. For a frame of the module the context was built for, only the keys that differ between the module's entry points are replaced (a custom field's `entryPoint`, `renderContext`, `experience`), computed by describing the sibling frames and comparing, and the rest is kept, so a `--context` value the developer passed survives; a key a sibling has and this frame does not (a gadget view has no `entryPoint`) is dropped. For a frame of another module, every key its `describe` owns is replaced and every key the first module's `describe` owned is dropped, so one module's field id, sample value or entry point never reaches another. `stored` is the host's store, read for the frame's scope off the restamped extension; a value found there replaces the frame's host-state key either way. The cloned placement (the issue, the content) still comes from the startup context; see [module contexts](./module-contexts.md#cli-hydration-flags).
 
 ---
 
@@ -152,4 +153,28 @@ A `@forge/manifest` bump that adds a module type or an entry point fails here un
 4. Run the contract test, then the type's own test under `src/__tests__/`, then the full suite.
 5. Add the type's row to [module contexts](./module-contexts.md) and [module support](./module-support.md).
 
-A host action a type needs beyond the registry (a refresh trigger a test fires at mounted gadgets, for instance) is an explicit `sim.ui` method, since it is something a test does, not a fact about the type.
+A host action a type needs beyond the registry is an explicit `sim.ui` method, since it is something a test does, not a fact about the type. What the action does to which frame is still the descriptor's to say: `sim.ui.refreshGadget()` and the dev server's `gadgetRefresh` both run `planGadgetRefresh()` from the gadget descriptor.
+
+---
+
+## Dashboard gadgets
+
+`src/module-types/descriptors/gadget.ts`, from the [dashboard gadget reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/jira-dashboard-gadget/).
+
+| Fact | In the sim |
+| --- | --- |
+| Entry points | The module's `resource` is the view, `edit.resource` the edit view. With an edit view the frames are `<key>--view` and `<key>--edit`; without one the gadget keeps its flat key. Both may name the same resource. |
+| `entryPoint` | `'edit'` on the edit frame, absent on the view. The page only shows `context.extension.entryPoint === 'edit'`; the dashboard widget page, the module's successor, says the key is "empty or omitted for the default view". |
+| `dashboard.id`, `gadget.id` | One simulated dashboard (`SIM_DASHBOARD_ID`) and an id hashed from the manifest key (`gadgetId()`), both overridable through `context`. |
+| `gadgetConfiguration` | `{}` until an edit frame submits. The edit frame's `view.submit(fields)` stores the fields, `refresh` included, under the frame's `gadget.id`. Whether Jira keeps `refresh` inside the configuration, and what an unconfigured gadget sees, the page does not say. |
+| `refresh` | Flagged with a warning when it is not a positive integer. No timer runs off it. |
+| `refreshable: false` | Read by `parse`; it decides what a refresh does. |
+
+A refresh is planned by `planGadgetRefresh(manifest, initiator?)`:
+
+| Button | Gadget on default behaviour | Gadget with `refreshable: false` |
+| --- | --- | --- |
+| The gadget's own | Its view frame is reloaded; no event | Stays mounted; every gadget frame gets `JIRA_DASHBOARD_GADGET_REFRESH` with `{ origin: 'gadget', gadgetId }` |
+| The dashboard's | View frame reloaded | Gets the event with `{ origin: 'dashboard' }` |
+
+A frame that is reloaded is not also sent the event. Headless, `sim.ui.refreshGadget(key?)` re-renders the reloaded frames and delivers the event to the listeners the other rendered gadget frames registered through `events.on()`, one frame at a time. Under `forge-sim dev`, the gear menu on a gadget's page has **Refresh gadget** and **Refresh dashboard**; the dev server pushes the plan to every frame and each frame's bridge reloads or dispatches the event. A Custom UI gadget without an edit view has no gear, so no button.
