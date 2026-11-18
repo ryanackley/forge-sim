@@ -107,7 +107,17 @@ ${APP}`);
     });
     expect(split.frames.map((f) => f.key)).toEqual(['cfg--view', 'cfg--config']);
     expect(split.frames[0]).toMatchObject({ manifestKey: 'cfg', viewMode: 'view', title: 'Cfg (View)', icon: 'i.svg', render: 'native' });
-    expect(split.frames[1]).toMatchObject({ manifestKey: 'cfg', viewMode: 'config', title: 'Cfg (Config)', icon: 'c.svg', resourceKey: 'config-res', render: 'native' });
+    expect(split.frames[1]).toMatchObject({ manifestKey: 'cfg', viewMode: 'config', title: 'Cfg (Config)', icon: 'c.svg', resourceKey: 'config-res' });
+    // The module's flag is not the config's: a config that names its own
+    // resource is UI Kit only when it says so itself.
+    expect(split.frames[1].render).toBeUndefined();
+
+    const native = splitModule(descriptor, 'macro', {
+      key: 'cfg', title: 'Cfg', resource: 'main',
+      config: { resource: 'config-res', render: 'native' },
+    });
+    expect(native.frames[0].render).toBeUndefined();
+    expect(native.frames[1].render).toBe('native');
   });
 });
 

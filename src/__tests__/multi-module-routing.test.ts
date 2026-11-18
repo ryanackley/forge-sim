@@ -233,6 +233,7 @@ modules:
       render: native
       config:
         resource: board
+        render: native
       resolver:
         function: resolver
   function:

@@ -18,10 +18,18 @@ export interface SplitResult {
   warnings: ManifestWarning[];
 }
 
-/** The `render` flag a frame carries: the entry point's own, else the module's. */
-function renderOf(entry: RawManifestModule | undefined, mod: RawManifestModule): Pick<ManifestUIModule, 'render'> {
-  const render = typeof entry?.render === 'string' ? entry.render : mod.render;
-  return typeof render === 'string' ? { render } : {};
+/**
+ * The `render` flag a frame carries: the one written beside the resource it
+ * uses. An entry point that names its own resource is UI Kit only when it
+ * says `render: native` itself ("UI Kit uses `render: native` on both the
+ * macro and config", developer.atlassian.com/platform/forge/add-custom-configuration-to-a-macro/;
+ * a custom field's Custom UI edit is `edit: { resource }` with no flag,
+ * manifest-reference/modules/jira-custom-field/ § Edit mode); the module's
+ * flag is not inherited. A frame served by the module's own resource carries
+ * the module's.
+ */
+function renderOf(source: RawManifestModule | undefined): Pick<ManifestUIModule, 'render'> {
+  return typeof source?.render === 'string' ? { render: source.render } : {};
 }
 
 function experienceOf(entry: RawManifestModule | undefined): string[] | undefined {
@@ -49,7 +57,7 @@ export function splitModule(
   const extras = defined(descriptor.parse?.(mod) ?? {});
 
   // Which nested entry points the manifest names a resource for.
-  const present: Array<{ name: EntryPointName; suffix: string; entry: RawManifestModule | undefined; resource: string }> = [];
+  const present: Array<{ name: EntryPointName; suffix: string; entry: RawManifestModule | undefined; resource: string; ownResource: boolean }> = [];
   for (const spec of descriptor.entryPoints ?? []) {
     const entry = mod[spec.path];
     const nested = entry && typeof entry === 'object' ? entry : undefined;
@@ -60,7 +68,7 @@ export function splitModule(
       warnings.push({ level: 'warning', message: refusal });
       continue;
     }
-    present.push({ name: spec.name, suffix: spec.suffix, entry: nested, resource });
+    present.push({ name: spec.name, suffix: spec.suffix, entry: nested, resource, ownResource: typeof nested?.resource === 'string' });
   }
 
   const frame = (
@@ -68,6 +76,7 @@ export function splitModule(
     role: EntryPointName | undefined,
     resourceKey: string,
     entry: RawManifestModule | undefined,
+    renderSource: RawManifestModule | undefined,
   ): ManifestUIModule => {
     const icon = entry?.icon ?? mod.icon;
     const experience = experienceOf(entry);
@@ -82,7 +91,7 @@ export function splitModule(
       endpointKey,
       resourceKey,
       ...(icon !== undefined ? { icon } : {}),
-      ...renderOf(entry, mod),
+      ...renderOf(renderSource),
       ...(experience ? { experience } : {}),
       ...extras,
     };
@@ -93,13 +102,13 @@ export function splitModule(
   const main = descriptor.main;
   if (main && typeof mod.resource === 'string' && mod.resource.length > 0) {
     if (present.length === 0) {
-      frames.push(frame(mod.key, undefined, mod.resource, undefined));
+      frames.push(frame(mod.key, undefined, mod.resource, undefined, mod));
     } else {
-      frames.push(frame(main.suffix ? `${mod.key}${main.suffix}` : mod.key, main.role, mod.resource, undefined));
+      frames.push(frame(main.suffix ? `${mod.key}${main.suffix}` : mod.key, main.role, mod.resource, undefined, mod));
     }
   }
   for (const ep of present) {
-    frames.push(frame(`${mod.key}${ep.suffix}`, ep.name, ep.resource, ep.entry));
+    frames.push(frame(`${mod.key}${ep.suffix}`, ep.name, ep.resource, ep.entry, ep.ownResource ? ep.entry : mod));
   }
 
   warnings.push(...(descriptor.lint?.(mod) ?? []));
