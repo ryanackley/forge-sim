@@ -1,8 +1,8 @@
 /**
  * The module-type registry's behaviour through its consumers: the parser
  * splits frames as the descriptors say, the context builder fills a frame's
- * keys from `describe`, a frame's `view.submit()` lands in the one host-state
- * store, and the dev server's restamp re-describes a frame of another module.
+ * keys from `describe`, and a frame's `view.submit()` lands in the one
+ * host-state store.
  * docs/reference/module-types.md.
  */
 
@@ -10,7 +10,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { join } from 'node:path';
 import { ForgeSimulator } from '../simulator.js';
 import { parseManifestContent, type ManifestUIModule } from '../manifest.js';
-import { buildDefaultContext, buildForgeContext, customFieldId, restampSubModuleContext } from '../context.js';
+import { buildDefaultContext, buildForgeContext } from '../context.js';
 import { HostStateStore, recordSubmit, splitModule, moduleTypeDescriptor } from '../module-types/index.js';
 
 const APP = 'app:\n  runtime:\n    name: nodejs22.x\n';
@@ -153,57 +153,6 @@ describe('the host-state store', () => {
     const store = new HostStateStore();
     const panel: ManifestUIModule = { type: 'jira:issuePanel', key: 'panel', resourceKey: 'r' };
     expect(recordSubmit(store, panel, { any: 1 }, {})).toBeUndefined();
-  });
-});
-
-describe('re-describing a built context for another frame', () => {
-  const manifest = parseManifestContent(`
-modules:
-  jira:customFieldType:
-    - key: alpha
-      name: Alpha
-      type: number
-      view:
-        resource: r
-        experience: [issue-view]
-      edit:
-        resource: r
-        experience: [issue-create]
-    - key: beta
-      name: Beta
-      type: string
-      view:
-        resource: r
-        experience: [issue-view]
-resources:
-  - key: r
-    path: fe
-${APP}`);
-  const mod = (key: string) => manifest.uiModules.find((m) => m.key === key)!;
-
-  it('a sibling frame of the same module keeps the field and swaps the entry point keys', () => {
-    const ctx = buildDefaultContext('alpha--view', 'jira:customFieldType', null, { fieldValue: 5 }, manifest);
-    restampSubModuleContext(ctx, mod('alpha--edit'), manifest);
-    expect(ctx.moduleKey).toBe('alpha');
-    expect(ctx.extension.entryPoint).toBe('edit');
-    expect(ctx.extension.renderContext).toBe('issue-create');
-    expect(ctx.extension.fieldId).toBe(customFieldId('alpha'));
-    // A value the startup context carried for this field stays.
-    expect(ctx.extension.fieldValue).toBe(5);
-    // A stored value replaces it.
-    restampSubModuleContext(ctx, mod('alpha--view'), manifest, () => 11);
-    expect(ctx.extension.fieldValue).toBe(11);
-    expect(ctx.extension.entryPoint).toBe('view');
-  });
-
-  it('a frame of another module gets its own field, never the first module\'s', () => {
-    const ctx = buildDefaultContext('alpha--view', 'jira:customFieldType', null, undefined, manifest);
-    expect(ctx.extension.fieldValue).toBe(42);
-    restampSubModuleContext(ctx, mod('beta--view'), manifest, undefined, 'alpha');
-    expect(ctx.moduleKey).toBe('beta');
-    expect(ctx.extension.fieldId).toBe(customFieldId('beta'));
-    expect(ctx.extension.fieldType).toMatch(/\/static\/beta$/);
-    expect(ctx.extension.fieldValue).toBe('Sample value');
   });
 });
 

@@ -127,6 +127,8 @@ export function watchMockFile(
   sim: ForgeSimulator,
   appDir: string,
   log: (message: string) => void = console.log,
+  /** Called after a reload applied, for whoever caches product API answers. */
+  onReload?: () => void,
 ): () => void {
   const dir = join(appDir, MOCK_FILE_DIR);
   mkdirSync(dir, { recursive: true });
@@ -143,6 +145,7 @@ export function watchMockFile(
           if (summary) {
             log(`  🎭 Reloaded ${MOCK_FILE_DIR}/${MOCK_FILE_NAME} (${describeMockSummary(summary)})`);
           }
+          onReload?.();
         } catch (err: any) {
           // Keep the previously-applied mocks; a half-saved file mid-edit
           // is the normal case here, so warn without drama.

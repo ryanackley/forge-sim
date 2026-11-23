@@ -65,7 +65,9 @@ forge-sim dev --module my-issue-panel --issue PROJ-42 --port 3000
 **Context resolution order:**
 1. `--issue` / `--content` / `--space` — shortcut flags, hydrated via real product API if an account is connected (falls back to minimal synthetic context)
 2. `--context` — raw JSON merged into the `extension` object (smart detection: if you pass `issueKey` for a Jira module, it tries to hydrate)
-3. Defaults — `{ type: moduleType }` if nothing is provided
+3. Defaults — `{ type: moduleType }`, plus the canned `SIM` project or space for a module type that renders on one
+
+Each shortcut flag reaches only the modules that have that placement: `--issue` the modules that render on an issue, `--project` the project pages, `--content` / `--space` the Confluence content and space modules. `--context` reaches every module. See [module contexts](./module-contexts.md#cli-hydration-flags).
 
 When connected to a real Atlassian site (`forge-sim auth`), `--issue PROJ-42` fetches the actual issue data (type, project, IDs) so your app gets the same context it would in production.
 

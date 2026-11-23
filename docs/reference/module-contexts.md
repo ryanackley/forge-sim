@@ -382,7 +382,11 @@ argument is Forge's `{ installContext, license? }` with no `accountId`, and
 
 ## CLI Hydration Flags
 
-`forge-sim dev` builds the initial render context for a module from these flags. Pass any subset; missing pieces default to canned sim values (`sim-user-001`, `https://sim-site.atlassian.net`, etc.).
+`forge-sim dev` builds every module's context from these flags, with the same builder `sim.ui.render()` uses. Pass any subset; missing pieces default to canned sim values (`sim-user-001`, `https://sim-site.atlassian.net`, etc.).
+
+The flags are typed once for a session that may serve several modules, so each one reaches only the module types that have that placement: `--issue` the modules that render on an issue (issue panels, glances, actions, custom fields), `--project` the project pages, `--content` and `--space` the Confluence content and space modules (macros among them). A space page opened in a session started with `--issue PROJ-42` has its space and no issue; a project page beside an issue panel has the canned `SIM` project; a module with no placement (a global page, a dashboard gadget) gets none. A flag no module of the app can use draws a warning at startup. `--context` is the explicit override and reaches every module. This narrowing is the dev session's only: `sim.ui.render(key, { issueKey })` names its module, and the shorthand keys apply there as [described above](#hydrated-contexts-the-shorthand-keys).
+
+A hydrated placement is fetched once per session and reused for every `getContext` and `invoke` (against a connected site a hydration is a product API round trip of about 200 ms). It is fetched again after a save-triggered redeploy or a `.forge-sim/mocks.json` reload; a mock registered any other way mid-session, for an item already hydrated, takes effect at the next of those.
 
 
 | Flag                 | Hydrates                                                                                                                                                             | Notes                                                                                                                                        |

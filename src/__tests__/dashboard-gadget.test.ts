@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { ForgeSimulator } from '../simulator.js';
 import { parseManifestContent } from '../manifest.js';
-import { buildDefaultContext, buildForgeContext, restampSubModuleContext } from '../context.js';
+import { buildDefaultContext, buildForgeContext } from '../context.js';
 import { createDevServer, type DevServer } from '../dev-server.js';
 import { computeModulePageGroups, generateModulePageEntry } from '../dev-command.js';
 import {
@@ -147,42 +147,6 @@ describe('what Jira hands a gadget frame', () => {
     expect(ctx.extension.dashboard).toEqual({ id: '100' });
     expect(ctx.extension.gadget).toEqual({ id: '200' });
     expect(ctx.extension.gadgetConfiguration).toEqual({ jql: 'project = TEST' });
-  });
-});
-
-describe('restamping a dev context for a gadget frame', () => {
-  const manifest = parseManifestContent(GADGETS);
-  const frame = (key: string) => manifest.uiModules.find((m) => m.key === key)!;
-
-  it('the view frame of the module an edit context was built for loses entryPoint', () => {
-    const ctx = buildDefaultContext('stats--edit', TYPE, undefined, undefined, manifest);
-    expect(ctx.extension.entryPoint).toBe('edit');
-    restampSubModuleContext(ctx, frame('stats--view'), manifest);
-    expect('entryPoint' in ctx.extension).toBe(false);
-    expect(ctx.extension.gadget).toEqual({ id: gadgetId('stats') });
-  });
-
-  it('a gadget frame served off a custom field\'s context gets none of the field\'s keys', () => {
-    const ctx = buildDefaultContext('score--edit', 'jira:customFieldType', undefined, undefined, manifest);
-    expect(ctx.extension.entryPoint).toBe('edit');
-    expect(ctx.extension.fieldValue).toBe(42);
-    ctx.extension.type = TYPE;
-    restampSubModuleContext(ctx, frame('stats--view'), manifest, undefined, 'score');
-    expect(ctx.moduleKey).toBe('stats');
-    expect(ctx.extension).toEqual({
-      type: TYPE,
-      dashboard: { id: SIM_DASHBOARD_ID },
-      gadget: { id: gadgetId('stats') },
-      gadgetConfiguration: {},
-    });
-  });
-
-  it('another gadget\'s frame reads its own configuration, scoped by its own gadget id', () => {
-    const store = new Map<string, unknown>([[`clock/${gadgetId('clock')}`, { tz: 'UTC' }]]);
-    const ctx = buildDefaultContext('stats--view', TYPE, undefined, undefined, manifest);
-    restampSubModuleContext(ctx, frame('clock'), manifest, (scope) => store.get(`clock/${scope}`), 'stats');
-    expect(ctx.extension.gadget).toEqual({ id: gadgetId('clock') });
-    expect(ctx.extension.gadgetConfiguration).toEqual({ tz: 'UTC' });
   });
 });
 

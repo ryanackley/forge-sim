@@ -28,7 +28,7 @@ import { printManifestWarnings } from './manifest-validation.js';
 import { createDevServer } from './dev-server.js';
 import { parseManifest, type ParsedManifest, type ManifestUIModule, BACKGROUND_SCRIPT_TYPES, getCompatibleBackgroundScripts } from './manifest.js';
 import { saveState, loadState, clearState, claimStateLock, ownsStateLock, releaseStateLock } from './persistence.js';
-import { buildDefaultContext, buildForgeContext, contextFlagForModuleType, type RenderContextOptions } from './context.js';
+import { buildDefaultContext, buildForgeContext, contextFlagForModuleType, renderOptionsForPlacement, type RenderContextOptions } from './context.js';
 // Which frames a split module has, their order and which one's submit the
 // Save button drives come from the module-type registry
 // (docs/reference/module-types.md).
@@ -227,6 +227,36 @@ export function contextHintLines(
     `     💡 No context flags — modules render with default context.`,
     `        Hydrate real context: forge-sim dev ${flagExamples}  (or --context '<json>')`,
   ];
+}
+
+/**
+ * Startup warning for a placement flag no module of the app can use. A flag
+ * reaches only the module types that have its placement
+ * (`renderOptionsForPlacement` in src/context.ts), so `--issue` on an app
+ * of Confluence macros changes nothing, and saying so beats leaving the
+ * developer to wonder why the issue never shows up.
+ */
+export function unusedContextFlagLines(
+  detected: DetectedModule[],
+  renderContext?: RenderContextOptions,
+): string[] {
+  if (!renderContext) return [];
+  const given: Array<[flag: string, value: string | undefined, where: string]> = [
+    ['--issue', renderContext.issueKey, 'on an issue'],
+    ['--project', renderContext.projectKey, 'on a project'],
+    ['--content', renderContext.contentId, 'on Confluence content or in a space'],
+    ['--space', renderContext.spaceKey, 'on Confluence content or in a space'],
+  ];
+  const lines: string[] = [];
+  for (const [flag, value, where] of given) {
+    if (value === undefined) continue;
+    const key = flag === '--issue' ? 'issueKey' : flag === '--project' ? 'projectKey' : flag === '--content' ? 'contentId' : 'spaceKey';
+    const used = detected.some((d) => key in renderOptionsForPlacement({ [key]: value }, d.module.type));
+    if (!used) {
+      lines.push(`     ⚠️  ${flag} ${value} has no effect: no module of this app renders ${where}.`);
+    }
+  }
+  return lines;
 }
 
 /**
@@ -1508,7 +1538,10 @@ export async function devCommand(options: DevCommandOptions) {
   // provided. Either builder reads the module (a custom field's data type and
   // experiences, a sub-module's manifest key) off the manifest.
   const moduleContext = renderContext
-    ? await buildForgeContext(sim, primaryModule.module.key, primaryModule.module.type, renderContext)
+    ? await buildForgeContext(
+        sim, primaryModule.module.key, primaryModule.module.type,
+        renderOptionsForPlacement(renderContext, primaryModule.module.type),
+      )
     : buildDefaultContext(primaryModule.module.key, primaryModule.module.type, sim.productApi.connectedAccount, undefined, sim.getManifest());
 
   // Backend hot-redeploy on save (forge tunnel parity). The watcher fires
@@ -1554,6 +1587,7 @@ export async function devCommand(options: DevCommandOptions) {
     watchIgnoreDirs: devWatchIgnoreDirs,
     simulator: sim,
     context: moduleContext,
+    renderContext,
     onFileChange: redeployOnChange,
   });
   // Reassign — the requested port may have been taken and the bridge is
@@ -1565,7 +1599,7 @@ export async function devCommand(options: DevCommandOptions) {
   // above ignores dot-directories (so bundle-cache writes can't loop), so
   // the mock file gets its own dedicated watcher. Merge semantics — edits
   // apply on save; deleting a route needs a restart.
-  const stopMockWatch = watchMockFile(sim, appDir);
+  const stopMockWatch = watchMockFile(sim, appDir, undefined, () => devServer.clearPlacementCache());
 
   // ── Proxy mode: skip Vite, create reverse proxy instead ─────────────
   if (proxy) {
@@ -1781,7 +1815,7 @@ export async function devCommand(options: DevCommandOptions) {
     console.log('');
     console.log(`     🔧 Proxying all requests to ${proxy}`);
     console.log(`     💉 Bridge script injected into HTML responses`);
-    for (const line of contextHintLines(detectedModules, renderContext)) {
+    for (const line of [...contextHintLines(detectedModules, renderContext), ...unusedContextFlagLines(detectedModules, renderContext)]) {
       console.log(line);
     }
     console.log('');
@@ -1968,7 +2002,7 @@ export async function devCommand(options: DevCommandOptions) {
     if (manifest.remotes.size > 0) {
       console.log(`     ➜ JWKS:    ${localUrl}/__forge/jwks.json`);
     }
-    for (const line of contextHintLines(detectedModules, renderContext)) {
+    for (const line of [...contextHintLines(detectedModules, renderContext), ...unusedContextFlagLines(detectedModules, renderContext)]) {
       console.log(line);
     }
 

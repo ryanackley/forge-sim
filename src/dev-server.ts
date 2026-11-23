@@ -19,7 +19,7 @@ import { watch } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import type { ForgeDoc } from './ui/bridge.js';
 import { normalizeBridgeHeaders } from './ui/bridge.js';
-import { themeState, restampSubModuleContext, type ForgeColorMode, type ForgeContext } from './context.js';
+import { themeState, type ForgeColorMode } from './context.js';
 // What a frame's submit persists and which module a frame belongs to come
 // from the module-type registry (docs/reference/module-types.md).
 import { contextModuleKey, hostStateOf } from './module-types/index.js';
@@ -62,8 +62,18 @@ export interface DevServerOptions {
   onFileChange?: (changedFile: string) => Promise<ForgeDoc | null>;
   /** ForgeSimulator instance — required for browser mode RPC (invoke, fetchProduct, etc.) */
   simulator?: import('./simulator.js').ForgeSimulator;
-  /** Simulated Forge context returned by getContext */
+  /**
+   * The context served when a request names no module the deployed manifest
+   * has (or there is no simulator): the startup module's.
+   */
   context?: Record<string, any>;
+  /**
+   * The session's placement options (`--issue`, `--project`, `--content`,
+   * `--space`, `--context`). Every module's context is built from these with
+   * the builder headless renders use, each flag reaching only the module
+   * types that have that placement.
+   */
+  renderContext?: import('./context.js').RenderContextOptions;
 }
 
 /**
@@ -153,6 +163,13 @@ export interface DevServer {
   /** Port the WebSocket bridge is actually listening on (may differ from
    *  the requested port if it was taken). */
   readonly port: number;
+  /**
+   * Forget the placements hydrated so far (the issue behind `--issue`, the
+   * content behind `--content`), so the next context is hydrated afresh.
+   * The server does this itself on a redeploy; callers do it when what the
+   * product API answers has changed under it (a mock file reload).
+   */
+  clearPlacementCache(): void;
   /** Shut down the server */
   close(): void;
 }
@@ -224,6 +241,7 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
     onFileChange,
     simulator,
     context,
+    renderContext,
   } = options;
 
   const { wss, port: actualPort } = await bindWebSocketServer(requestedPort, strictPort);
@@ -371,6 +389,11 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
     return ctx;
   }
 
+  // Placements hydrated this session. Every getContext and every invoke
+  // builds a context, and a connected site answers a hydration in about
+  // 200 ms; a mock answers in microseconds, so this is for the former.
+  const placementCache: import('./context.js').PlacementCache = new Map();
+
   async function buildBaseModuleContext(
     reqModuleKey: string | undefined,
     contextOptions: Record<string, any> | undefined,
@@ -383,41 +406,30 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       const manifest = simulator.getManifest?.();
       const mod = manifest?.uiModules.find((m: any) => m.key === reqModuleKey);
       const moduleType = mod?.type ?? 'jira:issuePanel';
-      return buildForgeContext(simulator, reqModuleKey ?? 'sim-module', moduleType, contextOptions);
+      return buildForgeContext(simulator, reqModuleKey ?? 'sim-module', moduleType, contextOptions, placementCache);
     }
 
-    // If the client sent a moduleKey, rebuild context for that module
-    if (reqModuleKey && context) {
-      const ctx = { ...context, moduleKey: reqModuleKey, extension: { ...context.extension } };
-      // The startup context is built once for the PRIMARY module, so its
-      // extension.type is that module's type — stamp the requested module's
-      // real type or every other module sees the wrong placement and
-      // type-branching app code takes the wrong branch (adversarial 1019 F6:
-      // a jira:globalPage rendered with extension.type === 'macro'). The
-      // rest of the extension (hydrated issue/content, config) is shared
-      // dev-mode context and stays.
-      const reqModule = simulator?.getManifest?.()?.uiModules.find((m) => m.key === reqModuleKey);
-      if (reqModule?.type) ctx.extension.type = reqModule.type;
-      // A frame of a split module (a custom field's --view / --edit, a
-      // macro's --view / --config, a gadget's --view / --edit) reports its
-      // manifest module's key and the keys its entry point is handed; a
-      // value a frame submitted (a field value, a macro config, a gadget
-      // configuration) replaces the startup one.
-      if (reqModule && simulator) {
-        const ui = simulator.ui;
-        const manifestKey = reqModule.manifestKey ?? reqModule.key;
-        restampSubModuleContext(
-          ctx as ForgeContext, reqModule, simulator.getManifest(),
-          (scope) => ui.getHostState(manifestKey, scope),
-          context.moduleKey,
+    // A module the manifest has gets its own context, built the way a
+    // headless render of it would be: its type's placement and defaults, the
+    // session's flags where its type has that placement, and whatever a
+    // frame submitted for it (a field value, a macro config, a gadget
+    // configuration) read from the UI host's store. Nothing is copied from
+    // another module's context.
+    if (reqModuleKey && simulator) {
+      const reqModule = simulator.getManifest?.()?.uiModules.find((m) => m.key === reqModuleKey);
+      if (reqModule) {
+        const { buildForgeContext, renderOptionsForPlacement } = await import('./context.js');
+        return buildForgeContext(
+          simulator, reqModuleKey, reqModule.type,
+          renderOptionsForPlacement(renderContext, reqModule.type),
+          placementCache,
         );
       }
-      return ctx;
     }
 
     // Fall back to the default context passed at startup — a copy, since the
     // caller stamps per-frame fields (theme, acting user) onto what it gets.
-    if (context) return { ...context, extension: { ...context.extension } };
+    if (context) return { ...context, ...(reqModuleKey ? { moduleKey: reqModuleKey } : {}), extension: { ...context.extension } };
     const { buildDefaultContext } = await import('./context.js');
     const account = simulator?.productApi.connectedAccount;
     return buildDefaultContext(reqModuleKey ?? 'sim-module', undefined, account, undefined, simulator?.getManifest());
@@ -900,6 +912,8 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
 
         // Clear function registry — old handlers are stale after re-deploy
         fnRegistry.clear();
+        // A redeploy is the developer's "start over": hydrate again.
+        placementCache.clear();
 
         if (onFileChange) {
           try {
@@ -935,6 +949,7 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
     sendEvent,
     get clientCount() { return clients.size; },
     port: actualPort,
+    clearPlacementCache: () => placementCache.clear(),
     close,
   };
 }

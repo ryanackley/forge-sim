@@ -254,6 +254,8 @@ A save-triggered redeploy re-reads `manifest.yml` and loads it into the simulato
 
 **Update 2026-11-01:** the same applies to `context.permissions`. The dev server derives it from the manifest when it builds the startup context (`buildDefaultContext` in `src/dev-command.ts`) and serves that copy to every module, so a scope or `permissions.external` entry added mid-session reaches the backend seam (which reads `sim.getManifest()` per invocation) but not `view.getContext()` until a restart. The fix is the same decision as above.
 
+**Update 2026-11-23:** `context.permissions` no longer lags. The dev server builds each module's context per request with `buildForgeContext`, which reads `sim.getManifest()`, so a scope added mid-session reaches `view.getContext()` after the redeploy. The routers, the Tools API handler, the module pages and the banner still keep the boot manifest.
+
 ## `forge-sim dev` installs its shutdown handler after the servers are up
 
 State is restored and the backend deployed (which fires the scheduled triggers) before the Vite and WebSocket servers start, but the SIGINT/SIGTERM handler that saves state is installed only after they are listening (`src/dev-command.ts`, the `cleanup` closures). A Ctrl-C during the first Vite dependency optimize, which can take a while on a cold cache, exits without a save, so whatever the boot-time triggers wrote is lost; nothing persisted earlier is harmed. Left because the handler closes over the servers it tears down. A fix must install an early handler right after the deploy (save state, release the lock, exit) and replace it once the servers exist, or restructure the boot so the servers are created before the deploy fires the triggers.
@@ -354,3 +356,16 @@ Dev-only gaps: a Custom UI gadget without an edit view is served as the app's ow
 gear menu, so it has no refresh button; a "Refresh dashboard" press reaches only the gadget
 frames open in some browser tab. No MCP tool presses the buttons; `forge_ui_render` and
 `forge_ui_interact` reach the edit view and its submit.
+
+## `forge-sim dev` placement cache does not see every mock change
+
+The dev server hydrates a flagged placement (`--issue`, `--project`, `--content`) once per session and reuses it, because a connected site answers a hydration in about 200 ms and every `getContext` and `invoke` builds a context. The cache is cleared on a save-triggered redeploy and on a `.forge-sim/mocks.json` reload, but not when a mock for the same item is registered through the Tools UI or the HTTP API mid-session, nor when the acting account is switched to one on the same site. It was left because the startup context it replaces was never refreshed at all, so nothing regressed. A fix must decide whether the product API layer should announce mock changes (one hook every mock entry point calls) or whether the cache should hold only answers that came from a real backend, which needs the product API to say which kind answered.
+
+## `forge-sim dev --project` no longer reaches issue modules
+
+A dev session's `--project PROJ` used to hydrate a project into every module, an issue panel included, giving it `project` without `issue`. Flags now reach only the module types with that placement, so an issue panel started with `--project` alone gets `{ type }`, and a startup warning says the flag has no effect when the app has no project module. In Jira an issue panel always has both, so neither half-context is parity. A fix must decide whether an issue module with no `--issue` should get a canned issue (as project and space modules get a canned `SIM` placement), and whether `--project` should then pick that issue's project.
+
+## e2e: the manual-packaging spec's first test fails (invoke from a prebuilt panel never resolves)
+
+`npx playwright test e2e/manual-packaging.spec.ts` fails at its first test: the prebuilt panel of `e2e/fixtures/manual-packaging-ui` shows `jira:MOCK-1` (so `requestJira` works) but stays on `invoke-loading`, meaning `invoke('getText')` against the manual-packaged CJS backend in `out/index.js` never resolves in the browser. The remaining eight tests in the file are serial and do not run. It fails the same way with the per-module dev context change stashed, so it predates that change; it was found while running the whole Playwright suite rather than the specs near the change, and the cause was not investigated. The headless counterpart (`src/__tests__/manual-packaging-ui.test.ts`) passes. A fix must first find where the invoke stops (the dev server's `invoke` RPC, the manual-packaged handler load in `deployResolversOnly`, or the reply), then decide whether the fixture's backend shape (`require('@forge/resolver').default` kept external) is still a supported one.
+

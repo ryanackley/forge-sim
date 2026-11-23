@@ -249,6 +249,18 @@ describe('Dev command context flags', () => {
       expect(lines.join('\n')).toContain('--context');
     });
 
+    it('warns about a placement flag no module of the app can use, and only then', async () => {
+      const { unusedContextFlagLines } = await import('../dev-command.js');
+      const macros = [mod('macro'), mod('confluence:spacePage', 'm2')];
+      const lines = unusedContextFlagLines(macros, { issueKey: 'PROJ-1', spaceKey: 'DOCS' });
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('--issue PROJ-1 has no effect');
+      expect(unusedContextFlagLines([mod('jira:issuePanel')], { issueKey: 'PROJ-1' })).toEqual([]);
+      expect(unusedContextFlagLines([mod('jira:issuePanel')], { projectKey: 'PROJ' })[0]).toContain('--project PROJ has no effect');
+      expect(unusedContextFlagLines([mod('jira:dashboardGadget')], { context: { a: 1 } })).toEqual([]);
+      expect(unusedContextFlagLines(macros, undefined)).toEqual([]);
+    });
+
     it('suggests each relevant flag once across module kinds', async () => {
       const { contextHintLines } = await import('../dev-command.js');
       const lines = contextHintLines(

@@ -38,9 +38,7 @@ import {
   type RuntimePermissions,
 } from './manifest.js';
 import {
-  moduleTypeDescriptor,
   placementOf,
-  describeFrame,
   describeFrameWithState,
   contextFlagForPlacement,
 } from './module-types/index.js';
@@ -228,6 +226,59 @@ export function contextFlagForModuleType(
 }
 
 /**
+ * The session-wide placement flags of `forge-sim dev`, narrowed to what one
+ * module type can use. A render call names its module, so its shortcut keys
+ * apply as given; a dev session's flags are typed once for every module the
+ * app has, and an issue must not reach a Confluence space page or a
+ * dashboard gadget because the developer passed `--issue` for the panel
+ * beside it. `--issue` reaches the types that render on an issue,
+ * `--project` the ones that render on a project, `--content` and `--space`
+ * the ones that render on content or in a space. `context` is the explicit
+ * override and reaches every module.
+ */
+export function renderOptionsForPlacement(
+  options: RenderContextOptions | undefined,
+  moduleType: string,
+): RenderContextOptions {
+  if (!options) return {};
+  const placement = placementOf(moduleType);
+  const confluence = placement === 'content' || placement === 'space';
+  const { issueKey, projectKey, contentId, spaceKey, ...rest } = options;
+  return {
+    ...rest,
+    ...(issueKey !== undefined && placement === 'issue' ? { issueKey } : {}),
+    ...(projectKey !== undefined && placement === 'project' ? { projectKey } : {}),
+    ...(contentId !== undefined && confluence ? { contentId } : {}),
+    ...(spaceKey !== undefined && confluence ? { spaceKey } : {}),
+  };
+}
+
+/**
+ * The placement a module type always has, when the caller named none: the
+ * `SIM` project for a type that renders on a project, the `SIM` space for
+ * one that renders in a space.
+ */
+function defaultPlacement(moduleType: string, spaceKey?: string): Record<string, any> | null {
+  const placement = placementOf(moduleType);
+  if (placement === 'project') {
+    return {
+      type: moduleType,
+      project: { key: 'SIM', id: '10001', type: 'software' },
+      projectKey: 'SIM',
+      projectId: '10001',
+    };
+  }
+  if (placement === 'space') {
+    return {
+      type: moduleType,
+      space: { key: spaceKey ?? 'SIM', id: '65536' },
+      spaceKey: spaceKey ?? 'SIM',
+    };
+  }
+  return null;
+}
+
+/**
  * Module-type defaults for the keys still unset: what the type's `describe`
  * says the platform hands this frame. `stored` reads the host-state value
  * for the frame's scope (a submitted field value, a saved macro config), when
@@ -245,63 +296,6 @@ function applyFrameDefaults(
   const keys = describeFrameWithState(moduleType, { module, moduleKey, manifest, environmentId, extension }, stored);
   for (const [key, value] of Object.entries(keys)) {
     if (extension[key] === undefined) extension[key] = value;
-  }
-}
-
-/**
- * Re-describe a built context for another frame. `moduleKey` becomes the
- * frame's manifest module key. For a frame of the module the context was
- * built for (`builtFor`, the context's own key by default), only the keys
- * that differ between the module's entry points are replaced (a custom
- * field's `entryPoint`, `renderContext`, `experience`) and the rest kept;
- * for a frame of another module every key its `describe` owns is replaced
- * and every key the first module's `describe` owned is dropped, so one
- * module's field id, value or entry point never reaches another. Then the
- * value `stored` holds for the frame's scope, if any, replaces the frame's
- * host-state key; the scope is read off the restamped extension.
- * `forge-sim dev` uses this when a frame asks for a module the startup
- * context was not built for.
- */
-export function restampSubModuleContext(
-  ctx: ForgeContext,
-  mod: ManifestUIModule,
-  manifest: ParsedManifest | null | undefined,
-  stored?: (scope: string) => unknown,
-  builtFor: string = ctx.moduleKey,
-): void {
-  const manifestKey = mod.manifestKey ?? mod.key;
-  ctx.moduleKey = manifestKey;
-  const extension = ctx.extension as Record<string, any>;
-  const framesOf = (key: string) => manifest?.uiModules.filter((m) => (m.manifestKey ?? m.key) === key) ?? [];
-  const describe = (frame: ManifestUIModule, storedValue?: unknown) =>
-    describeFrame(frame.type, {
-      module: frame, moduleKey: frame.manifestKey ?? frame.key, manifest,
-      environmentId: ctx.environmentId, extension, stored: storedValue,
-    });
-
-  const fresh = describe(mod);
-  const replace = new Set<string>();
-  const drop = new Set<string>();
-  const sameModule = builtFor === manifestKey;
-  for (const other of framesOf(builtFor)) {
-    if (other === mod) continue;
-    const theirs = describe(other);
-    for (const key of Object.keys(theirs)) {
-      if (!(key in fresh)) drop.add(key);
-      else if (!sameModule || JSON.stringify(theirs[key]) !== JSON.stringify(fresh[key])) replace.add(key);
-    }
-  }
-  if (!sameModule) for (const key of Object.keys(fresh)) replace.add(key);
-
-  for (const key of drop) delete extension[key];
-  for (const key of Object.keys(fresh)) {
-    if (replace.has(key) || extension[key] === undefined) extension[key] = fresh[key];
-  }
-
-  const spec = moduleTypeDescriptor(mod.type)?.hostState;
-  if (spec && stored) {
-    const storedValue = stored(spec.scope(extension));
-    if (storedValue !== undefined) extension[spec.key] = describe(mod, storedValue)[spec.key];
   }
 }
 
@@ -346,6 +340,14 @@ export async function buildForgeContext(
   moduleKey: string,
   moduleType: string,
   options: RenderContextOptions = {},
+  /**
+   * Hydrated placements to reuse. `forge-sim dev` builds a context on every
+   * `getContext` and every `invoke`, and against a connected site each
+   * hydration is a product API round trip (about 200 ms measured), so the
+   * dev server passes one map per session. Headless callers pass none: a
+   * render hydrates once.
+   */
+  placementCache?: PlacementCache,
 ): Promise<ForgeContext> {
   // `context` merges, `extension` replaces — nesting one inside the other
   // silently mixes the two semantics, so reject it loudly. This is the single
@@ -414,33 +416,27 @@ export async function buildForgeContext(
   //    default one. No branch returns early: steps 3 and 4 apply to all.
   const placementKind = placementOf(moduleType);
   let placement: Record<string, any> | null = null;
+  const hydrated = (kind: string, id: string, hydrate: () => Promise<Record<string, any>>) =>
+    cachedPlacement(placementCache, [account?.site ?? '', kind, moduleType, id].join('\u0000'), hydrate);
   if (options.issueKey) {
-    placement = await hydrateJiraIssueContext(sim, moduleType, options.issueKey);
+    const issueKey = options.issueKey;
+    placement = await hydrated('issue', issueKey, () => hydrateJiraIssueContext(sim, moduleType, issueKey));
   } else if (options.contentId) {
-    placement = await hydrateConfluenceContentContext(sim, moduleType, options.contentId, options.spaceKey);
+    const contentId = options.contentId;
+    placement = await hydrated('content', `${contentId}\u0000${options.spaceKey ?? ''}`,
+      () => hydrateConfluenceContentContext(sim, moduleType, contentId, options.spaceKey));
   } else if (options.projectKey) {
-    placement = await hydrateJiraProjectContext(sim, moduleType, options.projectKey);
+    const projectKey = options.projectKey;
+    placement = await hydrated('project', projectKey, () => hydrateJiraProjectContext(sim, moduleType, projectKey));
   } else if (typeof extensionFields.issueKey === 'string' && placementKind === 'issue') {
+    const issueKey = extensionFields.issueKey;
     try {
-      placement = await hydrateJiraIssueContext(sim, moduleType, extensionFields.issueKey);
+      placement = await hydrated('issue', issueKey, () => hydrateJiraIssueContext(sim, moduleType, issueKey));
     } catch {
       // Fall through to the plain merge if the lookup itself throws.
     }
   } else if (!options.context) {
-    if (placementKind === 'project') {
-      placement = {
-        type: moduleType,
-        project: { key: 'SIM', id: '10001', type: 'software' },
-        projectKey: 'SIM',
-        projectId: '10001',
-      };
-    } else if (placementKind === 'space') {
-      placement = {
-        type: moduleType,
-        space: { key: options.spaceKey ?? 'SIM', id: '65536' },
-        spaceKey: options.spaceKey ?? 'SIM',
-      };
-    }
+    placement = defaultPlacement(moduleType, options.spaceKey);
   }
   base.extension = placement ?? { type: moduleType };
 
@@ -466,6 +462,25 @@ export async function buildForgeContext(
 }
 
 // ── Hydration helpers ───────────────────────────────────────────────────
+
+/** Hydrated placements by site, kind, module type and item, for one dev session. */
+export type PlacementCache = Map<string, Promise<Record<string, any>>>;
+
+/** One hydration per key; every reader gets its own copy to stamp keys onto. */
+async function cachedPlacement(
+  cache: PlacementCache | undefined,
+  key: string,
+  hydrate: () => Promise<Record<string, any>>,
+): Promise<Record<string, any>> {
+  if (!cache) return hydrate();
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = hydrate();
+    cache.set(key, pending);
+    pending.catch(() => cache.delete(key));
+  }
+  return structuredClone(await pending);
+}
 
 /**
  * Log a context-hydration fallback (publish-gate F8). `--issue GATE-1`
@@ -659,7 +674,11 @@ export function buildDefaultContext(
   const uiModule = manifest?.uiModules.find((m) => m.key === moduleKey);
   const reportedModuleKey = uiModule?.manifestKey ?? moduleKey;
   const environmentId = 'sim-env';
-  const extension: Record<string, any> = moduleType ? { type: moduleType } : {};
+  // The same canned placement buildForgeContext gives a render with no
+  // options, so the two builders agree on a project or space module.
+  const extension: Record<string, any> = moduleType
+    ? ((extraExtension ? null : defaultPlacement(moduleType)) ?? { type: moduleType })
+    : {};
   if (extraExtension) {
     Object.assign(extension, extraExtension);
   }

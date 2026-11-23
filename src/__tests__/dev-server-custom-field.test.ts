@@ -82,11 +82,13 @@ describe('Dev-server custom field entry points', () => {
   beforeAll(async () => {
     sim = createSimulator();
     await sim.loadManifest(MANIFEST);
-    // Mirror dev-command started with `--issue DEV-1`: the startup context is
-    // built for the primary module, the field's view entry point.
+    // Mirror dev-command started with `--issue DEV-1`: the session's flags,
+    // from which each frame's context is built, and the startup context of
+    // the primary module, the field's view entry point.
     server = await createDevServer({
       port: TEST_PORT,
       simulator: sim,
+      renderContext: { issueKey: 'DEV-1' },
       context: await buildForgeContext(sim, 'risk-score--view', 'jira:customFieldType', { issueKey: 'DEV-1' }),
     });
   });
@@ -108,7 +110,7 @@ describe('Dev-server custom field entry points', () => {
     await sim.stop();
   });
 
-  it('the view frame gets the manifest key, its entry point and the startup placement', async () => {
+  it('the view frame gets the manifest key, its entry point and the session\'s issue', async () => {
     const ctx = await rpc('getContext', { moduleKey: 'risk-score--view' });
     expect(ctx.moduleKey).toBe('risk-score');
     expect(ctx.extension).toMatchObject({
