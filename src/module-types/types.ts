@@ -69,6 +69,8 @@ export interface FrameInput {
   entryPoint: EntryPointName;
   manifest: ParsedManifest | null | undefined;
   environmentId: string;
+  /** The site the frame is on (`https://<site>.atlassian.net`), for a host page URL. */
+  siteUrl?: string;
   /** Placement and caller keys, already merged. Read only. */
   extension: Readonly<Record<string, unknown>>;
   /** The host-state value stored for this frame's scope, if any. */

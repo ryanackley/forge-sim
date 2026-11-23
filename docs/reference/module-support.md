@@ -143,7 +143,7 @@ These all follow the **UI + Resolver** or **UI + Custom UI** pattern. They have 
 | `confluence:spacePage` | ✅ Full | `{ type }` | Space-scoped page |
 | `confluence:contentAction` | ✅ Full | `content: { id }, space: { key, id }` | More actions menu on pages/blogs |
 | `confluence:contentBylineItem` | ✅ Full | `content: { id }, space: { key, id }` | Content byline metadata |
-| `confluence:contextMenu` | ✅ Full | `content: { id }, space: { key, id }` | Text selection context menu |
+| `confluence:contextMenu` | ✅ Full | `content: { id, type, subtype }, space: { key, id }, selectedText, location` | Text selection context menu; `selectedText` is a sample unless passed |
 | `macro` | ✅ Full | `content: { id }, space: { key }, config: {} ` | Confluence macro. **Custom config** (`config: { resource: '...' }`) splits the module into separately-routed view/config sub-modules with View / Config tabs in the parent shell. **Inline config** (`config: true` / `config: {}` + `ForgeReconciler.addConfig(<Config />)`) is captured from the second reconciler container and rendered as in-iframe View / Config tabs. Both flows store the submitted config keyed by the macro key; `useConfig()` reads `extension.config` via the real `@forge/react` package. |
 | `confluence:spaceSettings` | ⚠️ Partial | Generic | Parsed as UI module. No space-settings-specific context. |
 | `confluence:globalSettings` | ⚠️ Partial | Generic | Parsed as UI module. No global-settings-specific context. |
@@ -162,14 +162,14 @@ These all follow the **UI + Resolver** or **UI + Custom UI** pattern. They have 
 
 ## Bitbucket Modules
 
-All Bitbucket modules follow standard UI patterns (resource + resolver) but we have no Bitbucket-specific context hydration.
+All Bitbucket modules follow standard UI patterns (resource + resolver). The pull request modules get a sample `repository.uuid`, `pullRequest.id` and `location` ([module contexts](./module-contexts.md#bitbucket-pull-request-modules)); the others have no Bitbucket-specific context.
 
 | Module Key | Level | Notes |
 |------------|-------|-------|
 | `bitbucket:repoCodeOverviewCard` | ⚠️ Partial | Parsed as UI module. No repo context. |
 | `bitbucket:repoCodeOverviewAction` | ⚠️ Partial | Parsed as UI module. Renders modal in real Forge. |
 | `bitbucket:repoCodeOverviewPanel` | ⚠️ Partial | Parsed as UI module. |
-| `bitbucket:repoPullRequestCard` | ⚠️ Partial | Parsed as UI module. No PR context. |
+| `bitbucket:repoPullRequestCard` | ⚠️ Partial | Parsed as UI module. Sample repository and pull request context. |
 | `bitbucket:repoPullRequestAction` | ⚠️ Partial | Parsed as UI module. |
 | `bitbucket:repoPullRequestOverviewPanel` | ⚠️ Partial | Parsed as UI module. |
 | `bitbucket:repoMainMenuPage` | ⚠️ Partial | Parsed as UI module. Full page. |
@@ -194,21 +194,21 @@ All Bitbucket modules follow standard UI patterns (resource + resolver) but we h
 
 ## Jira Service Management Modules
 
-All JSM modules follow standard UI patterns but target the customer portal, which has its own context and rendering surface.
+All JSM modules follow standard UI patterns but target the customer portal, which has its own context and rendering surface. The portal modules get a sample of the extension keys their reference pages list ([module contexts](./module-contexts.md#jira-service-management-portal-modules)); the portal chrome itself is not rendered.
 
 | Module Key | Level | Notes |
 |------------|-------|-------|
 | `jiraServiceManagement:assetsImportType` | ❌ None | Modal for configuring asset imports. Specialized UI. |
 | `jiraServiceManagement:organizationPanel` | ⚠️ Partial | Parsed as UI module. No org context. |
-| `jiraServiceManagement:portalFooter` | ⚠️ Partial | Parsed as UI module. Portal-specific. |
-| `jiraServiceManagement:portalHeader` | ⚠️ Partial | Parsed as UI module. Portal-specific. |
-| `jiraServiceManagement:portalProfilePanel` | ⚠️ Partial | Parsed as UI module. |
-| `jiraServiceManagement:portalRequestCreatePropertyPanel` | ⚠️ Partial | Parsed as UI module. Saves data as issue properties during request creation. |
-| `jiraServiceManagement:portalRequestDetail` | ⚠️ Partial | Parsed as UI module. |
-| `jiraServiceManagement:portalRequestDetailPanel` | ⚠️ Partial | Parsed as UI module. Side panel. |
-| `jiraServiceManagement:portalRequestViewAction` | ⚠️ Partial | Parsed as UI module. |
-| `jiraServiceManagement:portalSubheader` | ⚠️ Partial | Parsed as UI module. |
-| `jiraServiceManagement:portalUserMenuAction` | ⚠️ Partial | Parsed as UI module. |
+| `jiraServiceManagement:portalFooter` | ⚠️ Partial | Parsed as UI module. Sample `page`, portal and request context. |
+| `jiraServiceManagement:portalHeader` | ⚠️ Partial | Parsed as UI module. Sample `page`, portal and request context. |
+| `jiraServiceManagement:portalProfilePanel` | ⚠️ Partial | Parsed as UI module. Sample `page` and `location`. |
+| `jiraServiceManagement:portalRequestCreatePropertyPanel` | ⚠️ Partial | Parsed as UI module. Sample portal and request type context. Saving data as request properties is not simulated. |
+| `jiraServiceManagement:portalRequestDetail` | ⚠️ Partial | Parsed as UI module. Sample portal and request context; no `request.property`. |
+| `jiraServiceManagement:portalRequestDetailPanel` | ⚠️ Partial | Parsed as UI module. Side panel. Sample portal and request context. |
+| `jiraServiceManagement:portalRequestViewAction` | ⚠️ Partial | Parsed as UI module. Sample portal and request context. |
+| `jiraServiceManagement:portalSubheader` | ⚠️ Partial | Parsed as UI module. Sample `page`, portal and request context. |
+| `jiraServiceManagement:portalUserMenuAction` | ⚠️ Partial | Parsed as UI module. Sample `location`. |
 | `jiraServiceManagement:queuePage` | ⚠️ Partial | Parsed as UI module. Queue management page. |
 
 ---
@@ -251,6 +251,6 @@ All JSM modules follow standard UI patterns but target the customer portal, whic
 ## Key Gaps (Ordered by Impact)
 
 1. **JQL functions** — Resolver exists but no invocation path outside UI context. Niche but some apps depend on it.
-2. **Bitbucket/Compass/JSM context** — UI renders but extension context is generic. Low priority unless someone's actually building for those products.
+2. **Bitbucket/Compass/JSM context** — the JSM portal and Bitbucket pull request modules get sample context; the rest (JSM queue page and organization panel, the other Bitbucket modules, Compass) render with a generic one. Low priority unless someone's actually building for those products.
 3. **Rovo agents** — `rovo:agent` is config-only + AI. Needs LLM integration. Rovo `action` modules are fully supported.
 4. **Permission/Merge Check** — Host-driven functions with no simulation trigger. Very niche.

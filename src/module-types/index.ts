@@ -28,10 +28,19 @@ export {
   describeFrame,
   describeFrameWithState,
   contextFlagForPlacement,
+  fillDefaults,
 } from './registry.js';
 export { splitModule, type SplitResult } from './split.js';
 export { HostStateStore, recordSubmit } from './host-state.js';
 export { contextModuleKey, appUuid, moduleTitle, moduleTitleI18nKey, entryPointLabel } from './keys.js';
+export {
+  SAMPLE_SELECTED_TEXT,
+  SIM_PORTAL_ID,
+  SIM_REQUEST_TYPE_ID,
+  SIM_REQUEST_KEY,
+  SIM_REPOSITORY_UUID,
+  SIM_PULL_REQUEST_ID,
+} from './descriptors/hosted.js';
 export {
   GADGET_MODULE_TYPE,
   GADGET_REFRESH_EVENT,

@@ -155,7 +155,9 @@ extension.projectId = '10001'
 
 Pass `contentId` (optionally with `spaceKey` as a hint) to hydrate (`GET /rest/api/content/<id>?expand=space` when connected). Sets `extension.content.{ id, type }` and `extension.space.{ key, id }`, plus flats `extension.contentId` / `extension.spaceKey`. In the offline fallback, `content.type` and `space.id` are omitted, and `space` is only set if you passed `spaceKey`.
 
-Content modules have **no auto-default**: without `contentId` they get bare `{ type }` (macros additionally get `config`, see [Macros](#macros)).
+Content modules have **no auto-default**: without `contentId` they get no `content` or `space` (macros additionally get `config` and `macro`, see [Macros](#macros); a context menu gets the keys below).
+
+A `confluence:contextMenu` frame also gets `extension.selectedText` (`'Sample selected text'` unless you pass one), `extension.location` (the page's URL, `<site>/wiki/spaces/<space>/pages/<id>`, or `<site>/wiki` with no content) and, on a hydrated content, `content.subtype: null`, as its [reference page](https://developer.atlassian.com/platform/forge/manifest-reference/modules/confluence-context-menu/#extension-context) lists.
 
 ### Confluence space modules
 
@@ -172,15 +174,14 @@ Passing `spaceKey` substitutes your key (no API fetch for space-only hydration).
 
 ### Everything else
 
-`jira:globalPage`, `jira:adminPage`, `confluence:globalPage`, `confluence:globalSettings`, `confluence:homepageFeed`, dashboards widgets, JSM modules, Bitbucket modules, Compass modules, commands, Rovo actions: all get the common context plus bare `extension: { type }`.
+`jira:globalPage`, `jira:adminPage`, `confluence:globalPage`, `confluence:globalSettings`, `confluence:homepageFeed`, dashboards widgets, the JSM modules outside the portal (queue page, organization panel), the Bitbucket modules outside a pull request, Compass modules, commands, Rovo actions: all get the common context plus bare `extension: { type }`.
 
-That's correct for the global/admin pages (the real platform sends no extra context there either). For the rest, the real platform sends richer shapes (`portal.id`, `repository.uuid`, …) that forge-sim doesn't fabricate; check the [Atlassian module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/) for the shape your module expects, then inject it:
+That's correct for the global/admin pages (the real platform sends no extra context there either). For the rest, the real platform sends richer shapes that forge-sim doesn't fabricate; check the [Atlassian module reference](https://developer.atlassian.com/platform/forge/manifest-reference/modules/) for the shape your module expects, then inject it:
 
 ```ts
-await sim.ui.render('my-portal-footer', {
+await sim.ui.render('my-queue-page', {
   extension: {
-    portal: { id: 5 },
-    request: { typeId: 12 },
+    project: { id: '10001', key: 'DESK' },
   },
 });
 ```
@@ -229,6 +230,8 @@ Not modelled: the `contextConfig` entry point, the bulk-edit `issues` / `project
 ## Macros
 
 Macros are Confluence content modules (hydration above), plus config handling: when no config has been saved, `extension.config` defaults to `{}` so `useConfig()` resolves instead of hanging.
+
+Every macro frame also carries the [macro editor's](https://developer.atlassian.com/platform/forge/manifest-reference/modules/macro/#extension-context-in-the-macro-editor) two flags: `extension.macro.isConfiguring` is `true` on a config resource's frame (`<key>--config`) and `false` on the macro's own, and `extension.macro.isInserting` is always `false`, since forge-sim has no insert flow. A bodied macro's `extension.macro.body` has no editor to come from: pass it as `context: { macro: { body } }` and the flags are filled in beside it.
 
 Config can be seeded three ways:
 
@@ -344,6 +347,28 @@ Every key can be set through `context`, and an explicit value wins: `sim.ui.rend
 Not modelled: `extension.location`, the auto-refresh timer, and what Jira shows an unconfigured gadget (the sim hands it `{}`); see `deferred-issues.md`.
 
 ---
+
+## Jira Service Management Portal Modules
+
+The nine portal modules get a sample of every key their reference page lists: one service desk (`portal.id: 1`), one request type (`request.typeId: 1`) and one request (`request.key: 'SIM-1'`), with `location` the matching customer portal URL on the site.
+
+| Module | Extension |
+| --- | --- |
+| `portalRequestDetail`, `portalRequestDetailPanel`, `portalRequestViewAction` | `portal.id`, `request.typeId`, `request.key`, `location` |
+| `portalRequestCreatePropertyPanel` | `portal.id`, `request.typeId`, `location` (the request does not exist yet) |
+| `portalHeader`, `portalSubheader`, `portalFooter` | `page` (`'view_request'` by default) and the keys that page has, `location` |
+| `portalProfilePanel` | `page: 'profile'`, `location` |
+| `portalUserMenuAction` | `location` |
+
+A header, subheader or footer renders on six pages (`help_center`, `portal`, `create_request`, `view_request`, `profile`, `my_requests`). Pass `context: { page: 'portal' }` to render it on another: a portal page has `portal.id`, a create form also `request.typeId`, a request view also `request.key`, and the other three have none. The reference pages only say these keys are present "depending on the page", so that split is forge-sim's reading. `request.property` on `portalRequestDetail` is not fabricated.
+
+Any key you pass wins, one level into an object: `context: { request: { key: 'DESK-42' } }` keeps the sample `typeId` beside your key and puts `DESK-42` in `location`.
+
+## Bitbucket Pull Request Modules
+
+`bitbucket:repoPullRequestAction`, `bitbucket:repoPullRequestCard` and `bitbucket:repoPullRequestOverviewPanel` get `repository.uuid` (`'{00000000-0000-4000-8000-000000000001}'`, wrapped in braces as Bitbucket's are), `pullRequest.id` (`1`, an integer) and `location` (`https://bitbucket.org/sim-workspace/sim-repo/pull-requests/1`). Pass your own with `context: { pullRequest: { id: 77 } }`.
+
+The `location` values in this section and the one above are sample URLs in the shape the products use; the reference pages do not specify the format.
 
 ## Workflow Modules
 

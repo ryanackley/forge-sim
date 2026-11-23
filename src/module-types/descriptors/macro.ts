@@ -38,9 +38,19 @@ export const macroDescriptor: ModuleTypeDescriptor = {
   entryPoints: [{ name: 'config', path: 'config', suffix: '--config' }],
   parse: (mod) => ({ inlineMacroConfig: hasInlineConfig(mod) || undefined }),
   lint: lintInlineConfig,
-  // The saved configuration, else `{}` so `useConfig()` resolves instead of
-  // hanging on a macro nothing was saved for.
-  describe: ({ stored }) => ({ config: stored !== undefined ? stored : {} }),
+  describe: ({ stored, entryPoint }) => ({
+    // The saved configuration, else `{}` so `useConfig()` resolves instead
+    // of hanging on a macro nothing was saved for.
+    config: stored !== undefined ? stored : {},
+    // § Extension context in the macro editor: `macro.isConfiguring` is
+    // "true if the currently rendered resource is the config resource, false
+    // if it is the macro's default resource"; `macro.isInserting` is true
+    // while a new macro is being inserted, and the sim has no insert flow,
+    // so every frame is an existing macro being edited. `macro.body` (a
+    // bodied macro's rich text) has no editor to come from here: pass it as
+    // `context: { macro: { body } }` and the flags are filled in beside it.
+    macro: { isConfiguring: entryPoint === 'config', isInserting: false },
+  }),
   hostState: {
     key: 'config',
     // The macro config API: a config frame submits `{ config, body?,

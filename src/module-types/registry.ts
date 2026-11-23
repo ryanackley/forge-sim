@@ -20,6 +20,7 @@ import { macroDescriptor } from './descriptors/macro.js';
 import { gadgetDescriptor } from './descriptors/gadget.js';
 import { workflowDescriptors } from './descriptors/workflow.js';
 import { placementDescriptors } from './descriptors/placements.js';
+import { contextMenuDescriptor, jsmPortalDescriptors, bitbucketPullRequestDescriptors } from './descriptors/hosted.js';
 import { knownBareModuleTypes } from './descriptors/known-bare.js';
 
 export const MODULE_TYPE_DESCRIPTORS: readonly ModuleTypeDescriptor[] = Object.freeze([
@@ -28,6 +29,9 @@ export const MODULE_TYPE_DESCRIPTORS: readonly ModuleTypeDescriptor[] = Object.f
   gadgetDescriptor,
   ...workflowDescriptors,
   ...placementDescriptors,
+  contextMenuDescriptor,
+  ...jsmPortalDescriptors,
+  ...bitbucketPullRequestDescriptors,
 ]);
 
 export const KNOWN_BARE_MODULE_TYPES: readonly KnownBareModuleType[] = Object.freeze(knownBareModuleTypes);
@@ -97,6 +101,39 @@ export function describeFrame(
   });
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * Lay a type's defaults under the keys an extension already has. A key the
+ * extension lacks takes the default. Where both hold an object, the default
+ * fills the sub-keys the extension's object lacks, one level down: that is
+ * how a hydrated `content` gains the `subtype` its type documents, and how a
+ * caller's `macro: { body }` keeps the editor flags. Anything the extension
+ * set wins. The type's host-state key is a value, not a structure: a
+ * configuration or field value the caller passed stands whole, never topped
+ * up from the stored one.
+ */
+export function fillDefaults(
+  type: string | undefined,
+  extension: Record<string, unknown>,
+  defaults: Record<string, unknown>,
+): void {
+  const valueKey = hostStateOf(type)?.key;
+  for (const [key, value] of Object.entries(defaults)) {
+    const current = extension[key];
+    if (current === undefined) {
+      extension[key] = value;
+    } else if (key !== valueKey && isPlainObject(current) && isPlainObject(value)) {
+      const merged: Record<string, unknown> = { ...current };
+      for (const [sub, subValue] of Object.entries(value)) {
+        if (merged[sub] === undefined) merged[sub] = subValue;
+      }
+      extension[key] = merged;
+    }
+  }
+}
+
 /**
  * `describeFrame` with the host-state value read for the frame's scope.
  * The scope is computed from the extension as it stands once the type's own
@@ -114,9 +151,7 @@ export function describeFrameWithState(
   const spec = hostStateOf(type);
   if (!spec || !read) return defaults;
   const settled: Record<string, unknown> = { ...input.extension };
-  for (const [key, value] of Object.entries(defaults)) {
-    if (settled[key] === undefined) settled[key] = value;
-  }
+  fillDefaults(type, settled, defaults);
   const stored = read(spec.scope(settled));
   return stored === undefined ? defaults : describeFrame(type, { ...input, stored });
 }

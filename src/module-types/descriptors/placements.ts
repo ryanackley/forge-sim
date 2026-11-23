@@ -26,7 +26,6 @@ export const placementDescriptors: ModuleTypeDescriptor[] = [
   // Confluence content: `extension.content` and `extension.space`.
   placed('confluence:contentAction', 'Content Action', 'confluence-content-action', 'content'),
   placed('confluence:contentBylineItem', 'Content Byline Item', 'confluence-content-byline-item', 'content'),
-  placed('confluence:contextMenu', 'Context Menu', 'confluence-context-menu', 'content'),
   // Confluence space: `extension.space`.
   placed('confluence:spacePage', 'Space Page', 'confluence-space-page', 'space'),
   placed('confluence:spaceSettings', 'Space Settings', 'confluence-space-settings', 'space'),

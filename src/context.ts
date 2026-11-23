@@ -40,6 +40,7 @@ import {
 import {
   placementOf,
   describeFrameWithState,
+  fillDefaults,
   contextFlagForPlacement,
 } from './module-types/index.js';
 // The custom field helpers kept their import path when they moved into the
@@ -291,12 +292,14 @@ function applyFrameDefaults(
   moduleKey: string,
   manifest: ParsedManifest | null | undefined,
   environmentId: string,
+  siteUrl: string,
   stored?: (scope: string) => unknown,
 ): void {
-  const keys = describeFrameWithState(moduleType, { module, moduleKey, manifest, environmentId, extension }, stored);
-  for (const [key, value] of Object.entries(keys)) {
-    if (extension[key] === undefined) extension[key] = value;
-  }
+  fillDefaults(
+    moduleType,
+    extension,
+    describeFrameWithState(moduleType, { module, moduleKey, manifest, environmentId, siteUrl, extension }, stored),
+  );
 }
 
 // ── Context Builder ─────────────────────────────────────────────────────
@@ -454,7 +457,7 @@ export async function buildForgeContext(
   //    value, a macro's config), with the value a frame submitted for this
   //    scope when the UI host stored one.
   applyFrameDefaults(
-    base.extension, moduleType, uiModule, base.moduleKey, manifest, base.environmentId,
+    base.extension, moduleType, uiModule, base.moduleKey, manifest, base.environmentId, base.siteUrl,
     (scope) => sim.ui?.getHostState?.(base.moduleKey, scope),
   );
 
@@ -674,6 +677,7 @@ export function buildDefaultContext(
   const uiModule = manifest?.uiModules.find((m) => m.key === moduleKey);
   const reportedModuleKey = uiModule?.manifestKey ?? moduleKey;
   const environmentId = 'sim-env';
+  const siteUrl = account ? `https://${account.site}` : 'https://sim-site.atlassian.net';
   // The same canned placement buildForgeContext gives a render with no
   // options, so the two builders agree on a project or space module.
   const extension: Record<string, any> = moduleType
@@ -687,13 +691,13 @@ export function buildDefaultContext(
   // buildForgeContext fills them, with no store to read submitted values
   // from (the dev server restamps those in when serving getContext).
   if (moduleType) {
-    applyFrameDefaults(extension, moduleType, uiModule, reportedModuleKey, manifest, environmentId);
+    applyFrameDefaults(extension, moduleType, uiModule, reportedModuleKey, manifest, environmentId, siteUrl);
   }
 
   return {
     accountId: account?.accountId ?? 'sim-user-001',
     cloudId: account?.cloudId ?? 'sim-cloud-001',
-    siteUrl: account ? `https://${account.site}` : 'https://sim-site.atlassian.net',
+    siteUrl,
     moduleKey: reportedModuleKey,
     environmentId,
     environmentType: 'DEVELOPMENT',
