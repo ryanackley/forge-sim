@@ -1,5 +1,13 @@
 # Testing Forge Apps with forge-sim
 
+> [!WARNING]
+> **Test configuration changed in 1.0.** If you are upgrading from 0.x, change your test runner config before running your tests:
+>
+> 1. Delete every `@forge/*` entry from the alias map (`resolve.alias` in Vitest, `moduleNameMapper` in Jest). A leftover entry fails with `Cannot find module 'forge-sim/shims/forge-<name>'`.
+> 2. Add `forge-sim/setup` to `setupFiles`, as shown in [Bundler Configuration](#bundler-configuration).
+>
+> The `put()` and `download()` helpers on the object store are also gone from app code. Seed test data with `sim.objectStore.put()`.
+
 forge-sim lets you write fast, deterministic tests for your Forge app (resolvers, triggers, queues, KVS, SQL, and product APIs) without a cloud deploy or an Atlassian site.
 
 For the complete `sim.*` surface this guide draws on, see the [programmatic API reference](../reference/api.md).
@@ -10,7 +18,6 @@ For the complete `sim.*` surface this guide draws on, see the [programmatic API 
   - [Vitest](#vitest)
   - [Webpack / Jest](#webpack--jest)
   - [Plain Node (no bundler)](#plain-node-no-bundler)
-  - [Why is this needed?](#why-is-this-needed)
 - [Getting Started](#getting-started)
   - [Install](#install)
   - [Your First Test](#your-first-test)
@@ -39,9 +46,7 @@ For the complete `sim.*` surface this guide draws on, see the [programmatic API 
 
 ## Bundler Configuration
 
-**Read this first because your tests won't work without it.**
-
-Forge apps import packages like `@forge/api`, `@forge/resolver`, `@forge/kvs`, etc. In production, the Forge runtime injects a few globals those packages talk to. forge-sim installs the same globals, so the real packages run unmodified; your test runner needs no alias for any of them, only the setup file that installs the frontend seam early.
+Add `forge-sim/setup` to your test runner's setup files. That is the only configuration a test run needs.
 
 ### Vitest
 
@@ -49,46 +54,14 @@ Forge apps import packages like `@forge/api`, `@forge/resolver`, `@forge/kvs`, e
 // vitest.config.ts
 import { defineConfig } from 'vitest/config';
 
-// No `@forge/*` alias: every package runs for real against the seams
-// forge-sim installs. Aliasing one breaks module resolution.
 export default defineConfig({
   test: {
-    // Installs the frontend seam before any test file evaluates, so the
-    // order of `import 'forge-sim'` vs `import '@forge/bridge'` in a test
-    // file stops mattering (the real @forge/bridge captures
-    // globalThis.__bridge at module evaluation and throws without it).
     setupFiles: ['forge-sim/setup'],
     testTimeout: 30_000,
     hookTimeout: 60_000,
   },
 });
 ```
-
-> **Note:** There is nothing to alias. forge-sim used to ship shims for the `@forge/*` packages; every one is gone, `@forge/resolver` last (if you're upgrading and see `Cannot find module 'forge-sim/shims/forge-resolver'`, delete that alias line).
->
-> **Every backend `@forge/*` package runs for real** — `@forge/api`, `@forge/kvs`, `@forge/sql`, `@forge/llm`, `@forge/object-store`, `@forge/events` and the backend `@forge/realtime`. They ship CJS and
-> route all their I/O through `global.__forge_fetch__`, which `createSimulator()`
-> installs — so the REAL packages run unmodified against the simulator's
-> storage. Aliasing them will break module resolution. (`@forge/kvs`,
-> `@forge/llm` and `@forge/object-store` had shims until the backend seam
-> migration; if you're upgrading, delete those lines.)
->
-> **Every frontend package is absent for the same reason.** `@forge/bridge`,
-> `@forge/react` (and their `/realtime`, `/router` subpaths) and the three
-> product bridges all talk to `globalThis.__bridge`, which forge-sim installs
-> on load, and the headless bridge host answers it. The real `@forge/bridge`
-> captures the seam at module evaluation, so either import `forge-sim` before
-> any of them in a test file, or — simpler — keep `setupFiles:
-> ['forge-sim/setup']` from the config above and forget about import order.
-> (All of these had shims until the frontend seam migration; delete those
-> alias lines when upgrading.)
->
-> **`@forge/resolver` needs no seam at all.** It holds its handler map in a
-> closure and performs no I/O; the platform only ever calls the closure its
-> `getDefinitions()` returns, and so does forge-sim. A test file that builds
-> a `Resolver` itself hands that closure to the sim with
-> `sim.resolver.registerDispatch('<function key>', resolver.getDefinitions())`;
-> a deployed app needs nothing, the deployer registers its exports.
 
 ### Webpack / Jest
 
@@ -117,12 +90,6 @@ If you're running tests with plain Node (no Vitest, no Jest, no bundler), `sim.d
 ```bash
 node my-test-script.js   # deploy() registers the shims automatically
 ```
-
-### Why is this needed?
-
-Your **app** never needs any of this: `sim.deploy()` and `sim.ui.render()` bundle it with esbuild first, the way `forge deploy` does, and the real `@forge/*` packages inside the bundle talk to the simulator through the globals it installs. The setup file exists for your **test file**, which a bundler-based runner (Vitest, Jest, webpack) resolves with its own pipeline: a test that imports `@forge/bridge` directly gets the real package, which captures `globalThis.__bridge` at module evaluation, so the seam has to be there first. Every `@forge/*` import in a test file should be left alone — the real package works against the installed seams (import `forge-sim` first, or keep the setup file, so they exist).
-
-> **`@forge/sql` note:** There is no shim for `@forge/sql`. The real `@forge/sql` package communicates with the simulator through a runtime hook (`global.__forge_fetch__`), which forge-sim installs automatically when you call `createSimulator()`. No alias needed for SQL.
 
 ---
 
@@ -161,20 +128,6 @@ describe('My Forge App', () => {
 ```
 
 `deploy()` reads your `manifest.yml`, imports your handlers, runs any scheduled triggers (like migrations), and wires everything up.
-
-### Anatomy of a Manifest
-
-forge-sim reads your standard, unmodified `manifest.yml`. The format is Atlassian's, and the authoritative documentation is the [Forge manifest reference](https://developer.atlassian.com/platform/forge/manifest-reference/). If you're new to Forge manifests, start there.
-
-What *is* forge-sim's job is how each module type maps to the sim API that exercises it:
-
-| Manifest module | Exercise with | Guide section |
-|-----------------|---------------|---------------|
-| UI modules (`jira:issuePanel`, macros, …) | `sim.ui.render('<key>')` / `sim.invoke('<resolver fn>', …)` | [UIKit 2 Rendering](#uikit-2-rendering) |
-| `trigger` | `sim.fireTrigger('avi:jira:created:issue', payload)` | [Trigger Tests](#trigger-tests) |
-| `scheduledTrigger` | `sim.fireScheduledTrigger('<key>')` (every scheduled trigger also fires once at `deploy()` — opt out with `fireScheduledTriggers: false`) | [Trigger Tests](#trigger-tests) |
-| `consumer` | `sim.queue.push('<queue>', { body })` or `Queue.push()` in app code | [Queue / Consumer Tests](#queue--consumer-tests) |
-| `webtrigger` | `sim.fireWebTrigger('<key>', request)` | [Trigger Tests](#trigger-tests) |
 
 A few sim-specific notes:
 
@@ -395,9 +348,7 @@ it('consumer processes queue jobs', async () => {
 
 #### Hunting race conditions: concurrent mode + KVS latency
 
-By default, consumers run **sequentially**: `push()` processes events one at a time and resolves after every consumer has finished. That is deliberate. Deterministic ordering surfaces fan-out bugs that real Forge's async queues would race-cover.
-
-Real Forge processes queue events concurrently, though, so consumer code with read-modify-write patterns can hide race conditions the sequential default never triggers. forge-sim has a two-part rig for flushing these out:
+By default, `push()` processes events one at a time and resolves after every consumer has finished, so a test gives the same result on every run. Real Forge processes queue events concurrently. A consumer that reads a value, changes it and writes it back can lose updates there, and the sequential default will not show it. Two settings together reproduce the problem:
 
 1. **Concurrent mode**: pass `queueMode: 'concurrent'` to `createSimulator()`, or flip it at runtime with `sim.queue.setMode('concurrent')`. Events within a push are processed in parallel. Per-event `concurrency` keys are still honored as shared semaphores across queues, matching the Forge spec.
 2. **KVS latency**: `sim.kvs.setLatency(true)` makes every KVS operation yield a macrotask before completing (pass a number for a random delay between 0 and that many milliseconds instead; `false` turns it off). Without this, in-memory KVS calls complete so fast that concurrent consumers rarely interleave. With it, read-modify-write windows actually open up.
@@ -419,7 +370,7 @@ it('counter consumer survives concurrent delivery', async () => {
 });
 ```
 
-Even in concurrent mode, `push()` resolves only after all events in the job settle, so the test keeps a deterministic finish line: no sleeps, no polling.
+In concurrent mode, `push()` still resolves only after every event in the job has settled, so the test can assert as soon as it returns.
 
 Recommended split: keep the sequential default for functional tests, then add one focused concurrent + latency test per consumer that mutates shared state.
 
@@ -608,7 +559,7 @@ sim.llm.reset();  // clears mocks + history, leaves the rest of the sim alone
 
 #### Real API fallthrough
 
-If no mock is queued **and** an Anthropic key is available, the simulator forwards the call to the real Anthropic API. An `ANTHROPIC_API_KEY` in the process env always counts; the `forge-sim auth --llm` key counts only after `sim.loadAuthFromEnv()` (or on a channel that connects, see [Credentials](../local-development/credentials.md#when-stored-credentials-are-used)). In CI you almost always want this to be impossible: either always queue a mock before every chat(), or unset the env var. When both are absent, `chat()` throws `LlmApiError(NO_API_KEY)` instead of silently doing nothing.
+If no mock is queued and an Anthropic key is available, the simulator sends the call to the real Anthropic API. An `ANTHROPIC_API_KEY` in the environment always counts. A key stored with `forge-sim auth --llm` counts only after `sim.loadAuthFromEnv()`, or on a channel that connects. [Credentials](../local-development/credentials.md#when-stored-credentials-are-used) lists those channels. In CI, unset the variable or queue a mock before every `chat()` call. With no mock and no key, `chat()` throws `LlmApiError(NO_API_KEY)`.
 
 ### UIKit 2 Rendering
 
@@ -767,7 +718,7 @@ it('debug example', async () => {
 
 ### Manual Packaging (prebuilt apps)
 
-Apps using [manual packaging](https://developer.atlassian.com/platform/forge/manifest-reference/packaging/) (`app.package.bundler: manual@2026`) test exactly like source apps — deploy and go. The only extra step is the one real Forge also requires: **run your build first.** The simulator loads the packaged output as-is (that's the parity contract), so a missing or stale `dist/` fails the deploy with a "run your build" error.
+Apps that use [manual packaging](https://developer.atlassian.com/platform/forge/manifest-reference/packaging/), with `app.package.bundler: manual@2026`, are tested the same way as source apps. Run your build before the tests. The simulator loads the packaged output from disk, and a missing or stale `dist/` fails the deploy with an error that tells you to run your build.
 
 ```ts
 // Run `tsc` / `vite build` before the test run (e.g. in package.json pretest).
@@ -891,9 +842,9 @@ unbind(); // stop listening
 
 ## Tips
 
-**One simulator per `describe` block, and one live at a time.** Create in `beforeAll`, stop in `afterAll`. This keeps tests isolated while sharing the deploy overhead. The seams the real `@forge/*` packages call are process globals, so they belong to whichever simulator bound them last; constructing a second simulator while the first is still live warns (once per process), since the first one's app code now reaches the second. Vitest runs each file in its own worker, so files never share a simulator; inside a file, stop before you construct the next.
+Use one simulator per `describe` block. Create it in `beforeAll` and stop it in `afterAll`, before you create another. Two live simulators in one process share state, and forge-sim prints a warning when it sees the second.
 
-**Use `sim.sql.start()` only when needed.** It launches an embedded MySQL process. If your app doesn't use `@forge/sql`, skip it; tests will be faster.
+**Use `sim.sql.start()` only when needed.** It launches an embedded MySQL process. If your app doesn't use `@forge/sql`, skip it. The tests start faster.
 
 **Mock product APIs before deploy.** If your app's scheduled triggers hit Jira/Confluence on startup, set up mocks first:
 
@@ -918,7 +869,7 @@ const item = await sim.kvs.get('item:123');
 expect(item).toBeUndefined();
 ```
 
-**`sim.stop()` cleans up everything.** It stops the MySQL process, restores the `process.env` keys a deploy injected, detaches the seams (a late call from the stopped simulator's app code rejects naming the stop), clears the bridge call log and resets the global simulator reference. Always call it in `afterAll`; a test that forgets leaves the next simulator inheriting the earlier app's variables.
+`sim.stop()` shuts down MySQL and restores the environment variables a deploy set. A test that skips it leaves those variables in place for the next simulator.
 
 ---
 
@@ -961,11 +912,9 @@ Two notes:
 
 ## Common Gotchas
 
-The things that have eaten the most debugging time. Check here first when a test does something weird.
+### Follow `render()` with `waitForContent()` when you load data in useEffect()
 
-### `useEffect` + `invoke()` returns the loading state
-
-`sim.ui.render()` only awaits the **initial** reconcile. If your component fetches data in a `useEffect` and re-renders when it lands, the rendered tree from `render()` is the pre-fetch state (`<Text>Loading…</Text>` or similar). Fix: chase it with `sim.ui.waitForContent(moduleKey, expectedText)`, which waits for the text **and** for the UI to settle (renders quiet, zero pending invokes), so the doc it returns is safe to `fillField`/`interact` with immediately. If you rendered manually and don't have a text landmark, `await sim.ui.settle(moduleKey)` does the same settling without the text match. If the text never arrives, read the timeout error: it says when the UI's `invoke()` asked for a key the module's own resolver function does not define, which is the usual reason a panel stays on its loading state. Same applies to the MCP `forge_ui_render` tool; use `forge_ui_wait_for` to settle. See [renderer.md § Server-mode useEffect and async state](../reference/renderer.md#server-mode-useeffect-and-async-state).
+`sim.ui.render()` returns the first render. A component that loads its data in a `useEffect` is still showing its loading state at that point. Follow every render that depends on useEffect with `sim.ui.waitForContent(moduleKey, expectedText)` and assert on the doc it returns. If there is no text to wait for, use `await sim.ui.settle(moduleKey)`.
 
 ### Scheduled triggers fire during `deploy()` — mock product APIs first
 
@@ -997,46 +946,14 @@ await sim.sql.start();
 await sim.deploy('./my-app');
 ```
 
-### Several `@forge/*` packages have no shim, and that's intentional
-
-There is no shim alias for any backend package: `@forge/api`, `@forge/sql`, `@forge/kvs`, `@forge/llm`, `@forge/object-store`, `@forge/events` or the backend `@forge/realtime`. Nor for `@forge/bridge` or `@forge/bridge/realtime`: the real frontend package talks to `globalThis.__bridge`, which forge-sim installs on load (import `forge-sim` before `@forge/bridge` in a test file — the package captures the seam at module evaluation). Nor for `@forge/resolver`: it holds its handler map in a closure and performs no I/O, so there is no seam to answer and nothing to replace; the sim calls the closure `getDefinitions()` returns, as the platform does. The backend packages talk to the simulator through a runtime hook (`global.__forge_fetch__`) that `createSimulator()` installs automatically — your app runs the same Atlassian code it runs in production, pointed at the sim's backends. If you add any of them to your `vitest.config.ts` alias map, you'll get module-resolution errors. Just leave them out.
-
-`@forge/api`, `@forge/kvs`, `@forge/llm`, `@forge/object-store`, `@forge/realtime` and `@forge/events` gained this status in the backend seam migration; all six previously had shims. If you're upgrading and see `Cannot find module 'forge-sim/shims/forge-kvs'` (or `-llm`, `-object-store`), delete that alias line.
-
-**`api.storage` is gone.** Atlassian removed the legacy `storage` export from `@forge/api` in June 2026, so the real package has no `storage` and neither does forge-sim. Migrate to `@forge/kvs` (`kvs.get` / `kvs.set` / `kvs.delete` / `kvs.query()` are drop-in for the common cases).
-
-The real `@forge/events` also validates **client-side**: queue keys must match `[a-zA-Z0-9-_]+`, a push must carry 1–50 events totalling under 200KB with object bodies, and `delayInSeconds` must be 0–900. Violations throw the real typed errors (`InvalidQueueNameError`, `NoEventsToPushError`, `TooManyEventsError`, `InvalidPushSettingsError`) — catchable by class, which the shim's look-alikes never were.
-
-With the real `@forge/object-store` there is also no `put()`/`download()` — those were sim-only helpers that never existed upstream. Use `createUploadUrl` + HTTP `PUT` and `createDownloadUrl` + HTTP `GET`, exactly as in production (the sim serves the minted URLs over real HTTP). For seeding test data directly, `sim.objectStore.put()` remains available on the simulator API.
-
-One behavior change comes with running the real `@forge/llm`: it validates prompts **client-side** before any request is made. A prompt with no `model`, no `messages`, or a `temperature` outside 0–1 now throws `PromptValidationError` — exactly as it would in production. The old shim accepted these, so a test that relied on that leniency was passing on behavior real Forge rejects.
-
 ### `sim.reset()` wipes mocks too
 
 `sim.reset()` is total: KVS, SQL, queues, resolvers, logs, LLM mocks, the lot, including module wiring (consumer registrations, entity schemas), so you must re-`deploy()` after a reset. If your tests share a sim across `it()` blocks via `beforeAll`/`afterAll`, calling `reset()` between tests can wipe the mock product routes you set up in `beforeAll`. Either re-mock in `beforeEach`, or use targeted resets like `sim.llm.reset()` / `sim.kvs.clear()` / `sim.queue.clear()` that leave the rest alone.
 
 The targeted `clear()` methods are safe `beforeEach` hygiene by design: they wipe runtime *data* but preserve module *wiring*. `sim.queue.clear()` keeps consumers registered; `sim.kvs.clear()` keeps entity schemas. Wiring only changes at `deploy()` and `reset()`.
 
-### Function-prop equality across renders
+### Comparing ForgeDoc trees with functions
 
-ForgeDoc serializes function props as `{ __fn__: '<id>' }` tokens, and **each render produces fresh IDs**. Don't snapshot a tree expecting `onClick` IDs to be stable, and don't compare two ForgeDocs structurally if either has handlers. See [renderer.md § Function serialization](../reference/renderer.md#function-serialization-__id__).
+ForgeDoc serializes function props as `{ __fn__: '<id>' }` tokens, and **each render produces fresh IDs**. Don't snapshot a tree expecting `onClick` IDs to be stable. See [renderer.md § Function serialization](../reference/renderer.md#function-serialization-__id__).
 
 Gotchas that live in the browser rather than the test runner (Atlaskit theming, `React.StrictMode`) are in [Local development § Common gotchas](../local-development/README.md#common-gotchas). MCP-specific gotchas (stale daemon after rebuild) are in [MCP server § Common gotchas](../ai/mcp.md#common-gotchas).
-
----
-
-## Doc examples are tested
-
-Every TypeScript code block in `README.md` and `docs/**/*.md` is typechecked against the live source API (`src/__tests__/docs-examples-typecheck.test.ts`), and yaml manifest blocks are parsed for unknown module types. New blocks are guarded automatically: a bare ` ```ts ` fence is checked by default.
-
-Three fence flags control this (they go after the language token, and are invisible in rendered markdown):
-
-| Fence | Meaning |
-|-------|---------|
-| ` ```ts ` | Typechecked (the default) |
-| ` ```ts no-check ` | Skipped — for output shapes, type-signature listings, and pseudo-code |
-| ` ```ts run=<file>#<region> ` | Must match a `// #region <name>` of a real test file that executes in the normal suite |
-
-Fragment blocks (no imports) compile inside an ambient world where `sim`, `createSimulator`, `route`, `WhereConditions`, etc. are already declared, the context a reader carries between blocks. Blocks with imports must be copy-paste runnable as-is.
-
-To make an example *executable*, add it as a `// #region` in a test under `src/__tests__/docs-examples/` (or in the fixture app at `src/__tests__/fixtures/docs-sample-app/`), then flag the doc block with `run=<file>#<region>`; the path resolves relative to `src/__tests__/`. `docs-examples-sync.test.ts` keeps the two in lockstep (whitespace-normalized), so the example in the docs is exactly the code that ran.
