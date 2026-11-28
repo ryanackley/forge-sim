@@ -25,7 +25,7 @@ import { CUSTOM_FIELD_MODULE_TYPES } from '../manifest.js';
 
 const require = createRequire(import.meta.url);
 const schema = JSON.parse(
-  readFileSync(require.resolve('@forge/manifest/out/schema/manifest-schema.json'), 'utf8'),
+  readFileSync(require.resolve('@forge/manifest/schema.json'), 'utf8'),
 );
 const definitions: Record<string, any> = schema.definitions ?? {};
 

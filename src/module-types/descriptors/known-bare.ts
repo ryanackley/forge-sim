@@ -31,11 +31,9 @@ export const knownBareModuleTypes: KnownBareModuleType[] = [
   bare('jira:globalPage', NO_EXTRA_DATA),
   bare('jira:adminPage', NO_EXTRA_DATA),
   bare('jira:personalSettingsPage', UNMODELLED),
-  bare('jira:fullPage', UNMODELLED),
   bare('confluence:globalPage', NO_EXTRA_DATA),
   bare('confluence:globalSettings', UNMODELLED),
   bare('confluence:homepageFeed', UNMODELLED),
-  bare('confluence:fullPage', UNMODELLED),
   bare('global:fullPage', UNMODELLED, MODULES),
   bare('global:ui', UNMODELLED, MODULES),
 
