@@ -16,6 +16,7 @@ import { createHash } from 'crypto';
 import { mkdtemp, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import './runtime/node-fetch-dispatcher.js';
 import { validate } from '@forge/manifest';
 import type { ManifestWarning } from './manifest.js';
 

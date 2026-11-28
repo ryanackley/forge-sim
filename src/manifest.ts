@@ -12,6 +12,7 @@
 
 import { parse as parseYaml } from 'yaml';
 import { readFile } from 'fs/promises';
+import './runtime/node-fetch-dispatcher.js';
 import { getHandlersDirectory } from '@forge/manifest';
 import type { External, Resources } from '@forge/manifest';
 import type {
