@@ -49,7 +49,8 @@
     },
     "./setup": {
       "types": "./dist/setup.d.ts",
-      "import": "./dist/setup.js"
+      "import": "./dist/setup.js",
+      "default": "./dist/setup.js"
     },
     "./shims/*": {
       "types": "./dist/shims/*.d.ts",

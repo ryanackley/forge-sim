@@ -153,6 +153,20 @@ describe('plain node, no loader (dist/)', () => {
     expect(result).toMatchObject({ localId: 'string' });
   });
 
+  it.skipIf(!distReady0)("'forge-sim/setup' resolves for a CommonJS lookup (how Jest finds a setupFiles entry)", () => {
+    // Jest resolves `setupFiles: ['forge-sim/setup']` with require
+    // conditions, then loads the file as an ES module. The lookup is the
+    // part that needs the export map's "default" condition.
+    const result = spawnNode([
+      `import { createRequire } from 'node:module';`,
+      `let resolved = null, err = null;`,
+      `try { resolved = createRequire(import.meta.url).resolve('forge-sim/setup'); } catch (e) { err = e.code; }`,
+      `console.log(JSON.stringify({ resolved, err }));`,
+    ], 'setup-cjs-resolve');
+    expect(result.err).toBeNull();
+    expect(String(result.resolved)).toBe(join(REPO_ROOT, 'dist', 'setup.js'));
+  });
+
   const distReady = existsSync(join(REPO_ROOT, 'dist', 'simulator.js'));
 
   it.skipIf(!distReady)('import @forge/bridge after constructing a sim: evaluates and answers', () => {
