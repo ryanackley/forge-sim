@@ -15,8 +15,9 @@ import { createInterface } from 'node:readline';
 import { ExternalAuthStore, loadProviderSecrets, saveProviderSecrets } from '../external-auth-store.js';
 import { parseManifest } from '../manifest.js';
 import { loadCredentials, saveCredentials, getDefaultAccount, setThirdPartyToken, type ThirdPartyToken } from './credentials.js';
-import { getOAuthCallbackRegistry } from './oauth-callback-registry.js';
+import { getOAuthCallbackRegistry, OAUTH_CALLBACK_PATH } from './oauth-callback-registry.js';
 import { ensureCallbackHost } from './standalone-callback-host.js';
+import { openBrowser } from '../open-browser.js';
 import type { ManifestAuthProvider } from '../types.js';
 
 export interface ExternalAuthCommandOptions {
@@ -137,6 +138,15 @@ async function authForProvider(
     }
   }
 
+  // A provider token is stored under the default Atlassian account
+  // (`thirdParty[accountId]` in credentials.json). Without one the exchange
+  // below would have nowhere to keep its token, so stop before the browser.
+  if (!getDefaultAccount(await loadCredentials(options.appDir))) {
+    console.error(`  ❌ No Atlassian account is stored, and forge-sim keeps a provider token under one.`);
+    console.log(`  Run \`forge-sim auth\` to add an account, then re-run \`forge-sim auth --provider ${providerKey}\`.`);
+    return;
+  }
+
   // Check if already authorized
   if (store.hasCredentials(providerKey)) {
     const acct = store.getAccount(providerKey);
@@ -151,7 +161,7 @@ async function authForProvider(
   // flow. Either way, dispatch is via the in-process OAuthCallbackRegistry.
   let host;
   try {
-    host = await ensureCallbackHost();
+    host = await ensureCallbackHost({ port: options.port });
   } catch (err: any) {
     console.error(`  ❌ ${err.message}`);
     return;
@@ -163,6 +173,8 @@ async function authForProvider(
     const captured: { token: ThirdPartyToken | null } = { token: null };
     const { state, redirectUri, promise } = getOAuthCallbackRegistry().register({
       providerKey,
+      // The provider must send the browser back to the port the host bound.
+      redirectUri: `http://localhost:${host.port}${OAUTH_CALLBACK_PATH}`,
       onCode: async (code) => {
         console.log('  Exchanging code for tokens...');
         captured.token = await store.exchangeCode(providerKey, code, redirectUri);
@@ -219,13 +231,6 @@ async function authForProvider(
   } finally {
     await host.shutdown();
   }
-}
-
-function openBrowser(url: string): void {
-  const { exec } = require('node:child_process');
-  const cmd = process.platform === 'darwin' ? 'open' :
-    process.platform === 'win32' ? 'start' : 'xdg-open';
-  exec(`${cmd} "${url}"`);
 }
 
 function prompt(question: string): Promise<string> {

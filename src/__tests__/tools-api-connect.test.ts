@@ -614,10 +614,10 @@ remotes:
     expect(res.body.error).toContain('forge-sim deploy --connect');
   });
 
-  it('connected dev: set the secret, then a Tools-UI reset reloads it', async () => {
+  it('connected dev: set the secret, then restart dev', async () => {
     const res = await startFlow({ connectByDefault: true, appDir: providerAppDir });
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/--secret` then reset from the Tools UI \(or restart dev\)\.$/);
+    expect(res.body.error).toMatch(/--secret` then restart dev\.$/);
   });
 
   // A refresh or an OAuth exchange replaces the token OBJECT, so unloadAuth()
