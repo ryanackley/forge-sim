@@ -4,11 +4,14 @@
  * This is the heart of the renderer. Each ForgeDoc node type gets mapped
  * to a real Atlaskit component so we render genuine Atlassian UI.
  *
- * Coverage: 78 UIKit 2 component types (all of @forge/react 12)
+ * src/__tests__/renderer-component-map.test.ts (the core suite) compares this
+ * map with the installed @forge/react and lists the types it leaves out.
+ *
+ * The entries, by group:
  * - Layout: Box, Stack, Inline, Bleed, Pressable, Text, Heading
  * - Navigation: Breadcrumbs, BreadcrumbsItem, Pagination
  * - Interactive: Button, ButtonGroup, LinkButton, LoadingButton, Toggle, Range,
- *   Checkbox, CheckboxGroup, Radio, RadioGroup, Select, TextField, TextArea,
+ *   Checkbox, CheckboxGroup, Radio, RadioGroup, Select, Textfield, TextArea,
  *   DatePicker, TimePicker, Calendar
  * - Display: Badge, Lozenge, Spinner, ProgressBar, ProgressTracker,
  *   SectionMessage, SectionMessageAction, EmptyState, Code, CodeBlock,
@@ -141,6 +144,21 @@ export type ComponentRenderer = (
 function cleanProps(props: Record<string, any>): Record<string, any> {
   const { text, ...rest } = props;
   return rest;
+}
+
+/**
+ * The documents a composite component sent under `name`.
+ *
+ * @forge/react evaluates an element or callback prop inside the app and sends
+ * the result as a ContentWrapper child carrying the prop's name
+ * (node_modules/@forge/react/out/components/utils/content-wrapper.js). A prop
+ * the app left out is a wrapper with no children.
+ */
+function wrappedContent(doc: ForgeDoc, name: string): ForgeDoc[] {
+  const wrapper = (doc.children ?? []).find(
+    (child) => child.type === 'ContentWrapper' && child.props?.name === name,
+  );
+  return wrapper?.children ?? [];
 }
 
 
@@ -343,31 +361,6 @@ function ChartWrapper({ title, subtitle, width, height, showBorder, children }: 
 // Hand-rolled ADF renderer removed — now using @atlaskit/renderer (ReactRenderer)
 
 // ── Stateful wrapper components (hooks require real React components) ────
-
-function PopupWrapper({ placement, triggerText, children }: {
-  placement?: string;
-  triggerText?: string;
-  children: React.ReactNode;
-}) {
-  const [open, setOpen] = React.useState(false);
-  return (
-    <Popup
-      isOpen={open}
-      onClose={() => setOpen(false)}
-      placement={placement ?? 'bottom-start'}
-      content={() => (
-        <div style={{ padding: '16px' }}>
-          {children}
-        </div>
-      )}
-      trigger={(triggerProps: any) => (
-        <Button {...triggerProps} onClick={() => setOpen(!open)}>
-          {triggerText ?? 'Toggle Popup'}
-        </Button>
-      )}
-    />
-  );
-}
 
 // ── Stateful CheckboxGroup wrapper ──────────────────────────────────────
 
@@ -1385,11 +1378,34 @@ export const COMPONENT_MAP: Record<string, ComponentRenderer> = {
     );
   },
 
-  Popup: (_props, children) => (
-    <PopupWrapper placement={_props.placement} triggerText={_props.triggerText}>
-      {children}
-    </PopupWrapper>
-  ),
+  // @forge/react calls the app's `content()` and `trigger()` itself and sends
+  // the results as two named wrappers
+  // (node_modules/@forge/react/out/components/popup.js). The app owns the
+  // open state: its trigger toggles `isOpen`, and `onClose` tells it about a
+  // click outside or Escape.
+  Popup: (props, _children, doc, renderChild) => {
+    const { isOpen, onClose, ...rest } = props;
+    const content = wrappedContent(doc, 'content').map((child) => renderChild(child));
+    const trigger = wrappedContent(doc, 'trigger').map((child) => renderChild(child));
+    return (
+      <Popup
+        {...rest}
+        isOpen={isOpen === true}
+        onClose={(...args: unknown[]) => onClose?.(...args)}
+        content={() => <>{content}</>}
+        // The popup is placed against this element, and a click inside it is
+        // not a click outside. The trigger the app wrote goes in unchanged.
+        // `fit-content` keeps the element the size of the trigger where a
+        // Stack would stretch it to the full width and centre the popup on
+        // the row.
+        trigger={(triggerProps: any) => (
+          <span ref={triggerProps.ref} style={{ display: 'inline-block', width: 'fit-content' }}>
+            {trigger}
+          </span>
+        )}
+      />
+    );
+  },
 
   // Comment per @atlaskit/forge-react-types CommentProps.codegen:
   //   - author?: string | { text: string, onClick? }
@@ -1401,7 +1417,14 @@ export const COMPONENT_MAP: Record<string, ComponentRenderer> = {
   //   - savingText?: string + isSaving?: boolean (optimistic-saving indicator)
   // Per docs author/time are documented as object form; our renderer also
   // accepts plain string for ergonomic backward-compat.
-  Comment: (props, children, _doc, renderChild) => {
+  //
+  // `avatar` and `content` are elements, so @forge/react sends them as two
+  // named wrappers, and those are the only children a Comment node has: the
+  // package replaces `children` with them
+  // (node_modules/@forge/react/out/components/comment.js).
+  Comment: (props, _children, doc, renderChild) => {
+    const avatar = wrappedContent(doc, 'avatar').map((child) => renderChild(child));
+    const content = wrappedContent(doc, 'content').map((child) => renderChild(child));
     const extractText = (v: unknown): string | undefined => {
       if (typeof v === 'string') return v;
       if (v && typeof v === 'object' && typeof (v as { text?: unknown }).text === 'string') {
@@ -1429,86 +1452,93 @@ export const COMPONENT_MAP: Record<string, ComponentRenderer> = {
     return (
       <div style={{
         border: '1px solid #DFE1E6', borderRadius: '3px', padding: '12px 16px', margin: '4px 0',
-        background: '#fff',
+        background: '#fff', display: 'flex', gap: '8px',
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-          {props.type && (
-            <span style={{
-              fontSize: '11px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px',
-              background: '#EAE6FF', color: '#403294', textTransform: 'uppercase',
-            }}>
-              {props.type}
-            </span>
-          )}
-          {props.restrictedTo && (
-            <span style={{ fontSize: '12px', color: '#6B778C' }}>
-              {props.restrictedTo}
-            </span>
-          )}
-          {authorText && (
-            authorOnClick ? (
-              <button
-                onClick={authorOnClick}
-                style={{
-                  background: 'none', border: 'none', padding: 0, cursor: 'pointer',
-                  fontWeight: 600, fontSize: '14px', color: '#0052CC',
-                }}
-              >
-                {authorText}
-              </button>
-            ) : (
-              <span style={{ fontWeight: 600, fontSize: '14px', color: '#172B4D' }}>
-                {authorText}
+        {/* The avatar has its own column on the left, as in @atlaskit/comment
+            (node_modules/@atlaskit/comment/dist/es2019/components/layout.js) */}
+        {avatar.length > 0 && (
+          <div data-testid="comment-avatar" style={{ flexShrink: 0 }}>{avatar}</div>
+        )}
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+            {props.type && (
+              <span style={{
+                fontSize: '11px', fontWeight: 700, padding: '2px 6px', borderRadius: '3px',
+                background: '#EAE6FF', color: '#403294', textTransform: 'uppercase',
+              }}>
+                {props.type}
               </span>
-            )
-          )}
-          {timeText && (
-            timeOnClick ? (
-              <button
-                onClick={timeOnClick}
-                style={{
-                  background: 'none', border: 'none', padding: 0, cursor: 'pointer',
-                  fontSize: '12px', color: '#6B778C',
-                }}
-              >
-                {timeText}
-              </button>
-            ) : (
+            )}
+            {props.restrictedTo && (
               <span style={{ fontSize: '12px', color: '#6B778C' }}>
-                {timeText}
+                {props.restrictedTo}
               </span>
-            )
+            )}
+            {authorText && (
+              authorOnClick ? (
+                <button
+                  onClick={authorOnClick}
+                  style={{
+                    background: 'none', border: 'none', padding: 0, cursor: 'pointer',
+                    fontWeight: 600, fontSize: '14px', color: '#0052CC',
+                  }}
+                >
+                  {authorText}
+                </button>
+              ) : (
+                <span style={{ fontWeight: 600, fontSize: '14px', color: '#172B4D' }}>
+                  {authorText}
+                </span>
+              )
+            )}
+            {timeText && (
+              timeOnClick ? (
+                <button
+                  onClick={timeOnClick}
+                  style={{
+                    background: 'none', border: 'none', padding: 0, cursor: 'pointer',
+                    fontSize: '12px', color: '#6B778C',
+                  }}
+                >
+                  {timeText}
+                </button>
+              ) : (
+                <span style={{ fontSize: '12px', color: '#6B778C' }}>
+                  {timeText}
+                </span>
+              )
+            )}
+            {editedText && (
+              <span style={{ fontSize: '12px', color: '#6B778C', fontStyle: 'italic' }}>
+                {editedText}
+              </span>
+            )}
+          </div>
+          <div style={{ fontSize: '14px', color: '#172B4D' }}>
+            {content}
+          </div>
+          {props.isSaving && props.savingText && (
+            <div style={{ fontSize: '12px', color: '#6B778C', marginTop: '4px', fontStyle: 'italic' }}>
+              {props.savingText}
+            </div>
           )}
-          {editedText && (
-            <span style={{ fontSize: '12px', color: '#6B778C', fontStyle: 'italic' }}>
-              {editedText}
-            </span>
+          {visibleActions.length > 0 && (
+            <div style={{ display: 'flex', gap: '12px', marginTop: '8px' }}>
+              {visibleActions.map((action: { text: string; onClick?: () => void }, i: number) => (
+                <button
+                  key={i}
+                  onClick={action.onClick}
+                  style={{
+                    background: 'none', border: 'none', padding: 0, cursor: 'pointer',
+                    fontSize: '13px', color: props.isError ? '#DE350B' : '#0052CC',
+                  }}
+                >
+                  {action.text}
+                </button>
+              ))}
+            </div>
           )}
         </div>
-        <div style={{ fontSize: '14px', color: '#172B4D' }}>
-          {children.map((child, i) => renderChild(child, i))}
-        </div>
-        {props.isSaving && props.savingText && (
-          <div style={{ fontSize: '12px', color: '#6B778C', marginTop: '4px', fontStyle: 'italic' }}>
-            {props.savingText}
-          </div>
-        )}
-        {visibleActions.length > 0 && (
-          <div style={{ display: 'flex', gap: '12px', marginTop: '8px' }}>
-            {visibleActions.map((action: { text: string; onClick?: () => void }, i: number) => (
-              <button
-                key={i}
-                onClick={action.onClick}
-                style={{
-                  background: 'none', border: 'none', padding: 0, cursor: 'pointer',
-                  fontSize: '13px', color: props.isError ? '#DE350B' : '#0052CC',
-                }}
-              >
-                {action.text}
-              </button>
-            ))}
-          </div>
-        )}
       </div>
     );
   },
@@ -1519,7 +1549,7 @@ export const COMPONENT_MAP: Record<string, ComponentRenderer> = {
     return <AtlaskitRenderer document={doc} />;
   },
 
-  Global: (_props, children, _doc, renderChild) => (
+  Global: (_props, children) => (
     <div style={{ display: 'flex', minHeight: '100vh' }}>
       <nav style={{
         width: '240px', background: '#f4f5f7', borderRight: '1px solid #DFE1E6',
@@ -1528,7 +1558,7 @@ export const COMPONENT_MAP: Record<string, ComponentRenderer> = {
         {/* Sidebar placeholder */}
       </nav>
       <main style={{ flex: 1, padding: '24px' }}>
-        {children.map((child, i) => renderChild(child, i))}
+        {children}
       </main>
     </div>
   ),

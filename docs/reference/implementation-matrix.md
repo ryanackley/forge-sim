@@ -393,8 +393,8 @@ UI Kit components and hooks. The reconciler produces ForgeDoc.
 |-----------|--------|-------|-------|
 | `DynamicTable` | ✅ | — | |
 | `InlineEdit` | ✅ | — | Rendered with `@atlaskit/inline-edit` |
-| `Popup` | ⚠️ | — | Same as `Tooltip`. Its portal flickers only under `forge-sim dev --strict-mode`. |
-| `Comment` | ✅ | — | Renders a comment block with author and time |
+| `Popup` | ⚠️ | — | Rendered with `@atlaskit/popup`. The app owns `isOpen`, and its own `trigger` is the anchor. The portal flickers only under `forge-sim dev --strict-mode`, as `Tooltip`'s does. |
+| `Comment` | ✅ | — | A styled block with the avatar, author, time, content and action links |
 | `AdfRenderer` | ✅ | — | Rendered with `@atlaskit/renderer` (`ReactRenderer`) |
 | `Global` | ⚠️ | — | Imported from `@forge/react/global`. Renders a main area beside an empty sidebar placeholder. `Sidebar`, `Main` and the menu-item components are not mapped and render as unknown-component placeholders |
 | `Em` | ✅ | — | Renders `<em>` |

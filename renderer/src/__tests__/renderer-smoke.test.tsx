@@ -962,15 +962,45 @@ describe('ForgeDocRenderer smoke tests', () => {
       ).toBeInTheDocument();
     });
 
-    it('Popup renders trigger button', () => {
-      renderDoc(
-        makeDoc('Popup', { triggerText: 'Open menu' }, [
-          makeDoc('String', { text: 'Menu content' }),
+    // The shape @forge/react sends for a Popup: it calls `content()` and
+    // `trigger()` inside the app and sends the results as two named
+    // ContentWrapper children (node_modules/@forge/react/out/components/popup.js).
+    const popupDoc = (props: Record<string, any>) =>
+      makeDoc('Popup', props, [
+        makeDoc('ContentWrapper', { name: 'content' }, [
+          makeDoc('Text', {}, [makeDoc('String', { text: 'Menu content' })]),
         ]),
-      );
-      expect(
-        screen.getByRole('button', { name: 'Open menu' }),
-      ).toBeInTheDocument();
+        makeDoc('ContentWrapper', { name: 'trigger' }, [
+          makeDoc('Button', {}, [makeDoc('String', { text: 'Open menu' })]),
+        ]),
+      ]);
+
+    it('Popup draws the trigger the app wrote, and no content while closed', () => {
+      renderDoc(popupDoc({ isOpen: false }));
+      expect(screen.getAllByRole('button')).toHaveLength(1);
+      expect(screen.getByRole('button', { name: 'Open menu' })).toBeInTheDocument();
+      expect(screen.queryByText('Menu content')).toBeNull();
+    });
+
+    it('Popup draws its content when the app says it is open', async () => {
+      renderDoc(popupDoc({ isOpen: true }));
+      expect(await screen.findByText('Menu content')).toBeInTheDocument();
+      // The trigger stays where it was; it is not part of the overlay.
+      expect(screen.getAllByRole('button', { name: 'Open menu' })).toHaveLength(1);
+    });
+
+    it('Popup calls onClose for a click outside, and not for a click on its trigger', async () => {
+      const onClose = vi.fn();
+      renderDoc(popupDoc({ isOpen: true, onClose }));
+      await screen.findByText('Menu content');
+
+      // The app's trigger toggles the popup itself. If the popup also closed
+      // on that click, the two would cancel out and it could never be shut.
+      fireEvent.click(screen.getByRole('button', { name: 'Open menu' }));
+      expect(onClose).not.toHaveBeenCalled();
+
+      fireEvent.click(document.body);
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     });
   });
 
@@ -1286,6 +1316,69 @@ describe('ForgeDocRenderer smoke tests', () => {
       const { container } = renderDoc(makeDoc('Global', {}));
       expect(container.querySelector('nav')).toBeInTheDocument();
       expect(container.querySelector('main')).toBeInTheDocument();
+    });
+
+    it('Global renders its children in the main area', () => {
+      const { container } = renderDoc(
+        makeDoc('Global', {}, [
+          makeDoc('Text', {}, [makeDoc('String', { text: 'Page body' })]),
+          makeDoc('String', { text: 'bare text' }),
+        ]),
+      );
+      const main = container.querySelector('main')!;
+      expect(main).toHaveTextContent('Page body');
+      expect(main).toHaveTextContent('bare text');
+      expect(screen.queryByText(/⚠/)).toBeNull();
+    });
+
+    // The shape @forge/react sends for a Comment: `avatar` and `content`
+    // arrive as two named ContentWrapper children, in that order, and a prop
+    // the app left out is a wrapper with no children
+    // (node_modules/@forge/react/out/components/comment.js).
+    const commentDoc = (
+      props: Record<string, any>,
+      avatar: ForgeDoc[],
+      content: ForgeDoc[],
+    ) =>
+      makeDoc('Comment', props, [
+        makeDoc('ContentWrapper', { name: 'avatar' }, avatar),
+        makeDoc('ContentWrapper', { name: 'content' }, content),
+      ]);
+
+    it('Comment draws the avatar and the content the package wraps', () => {
+      renderDoc(
+        commentDoc(
+          { author: { text: 'Alice' } },
+          [makeDoc('Text', {}, [makeDoc('String', { text: 'AV' })])],
+          [makeDoc('Text', {}, [makeDoc('String', { text: 'The comment body' })])],
+        ),
+      );
+      const avatar = screen.getByText('AV');
+      const author = screen.getByText('Alice');
+      const body = screen.getByText('The comment body');
+      expect(screen.queryByText(/⚠/)).toBeNull();
+      // Avatar first, then the author line, then the body.
+      const follows = Node.DOCUMENT_POSITION_FOLLOWING;
+      expect(avatar.compareDocumentPosition(author) & follows).toBeTruthy();
+      expect(author.compareDocumentPosition(body) & follows).toBeTruthy();
+      // The avatar sits beside the author line and the body, not above them.
+      const column = screen.getByTestId('comment-avatar');
+      expect(column).toContainElement(avatar);
+      expect(column).not.toContainElement(author);
+      expect(column).not.toContainElement(body);
+    });
+
+    it('Comment with no avatar draws its content and no avatar column', () => {
+      renderDoc(
+        commentDoc(
+          { author: { text: 'Alice' } },
+          [],
+          [makeDoc('Text', {}, [makeDoc('String', { text: 'The comment body' })])],
+        ),
+      );
+      expect(screen.getByText('The comment body')).toBeInTheDocument();
+      expect(screen.queryByTestId('comment-avatar')).toBeNull();
+      expect(screen.queryByText(/⚠/)).toBeNull();
     });
 
     it('Comment renders author and time (string-form, ergonomic backward-compat)', () => {

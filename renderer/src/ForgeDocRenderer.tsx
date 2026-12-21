@@ -130,8 +130,10 @@ function renderNode(
     renderNode(child, onEvent, onBridgeEvent)
   );
 
-  // Root container node — just render its children, no wrapper needed
-  if (doc.type === 'Root') {
+  // The two roots the reconciler creates: Root for ForgeReconciler.render()
+  // and MacroConfig for ForgeReconciler.addConfig(). Neither is a component,
+  // so render the children with no wrapper.
+  if (doc.type === 'Root' || doc.type === 'MacroConfig') {
     return <React.Fragment key={doc.key}>{children}</React.Fragment>;
   }
 

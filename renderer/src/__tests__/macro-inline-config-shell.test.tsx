@@ -123,6 +123,9 @@ describe('ForgeSimShell — macro inline config tabs', () => {
     expect(screen.getByText('config-x')).toBeInTheDocument();
     expect(screen.queryByText('view-x')).toBeNull();
     expect(G.__forgeSim.activeSubmitTree).toBe('macroConfig');
+    // MacroConfig is a root, as Root is: its children are drawn with no
+    // wrapper, not inside the fallback box that names an unknown type.
+    expect(screen.queryByText(/MacroConfig/)).toBeNull();
 
     // Switch back
     await act(async () => {
