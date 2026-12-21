@@ -108,7 +108,7 @@ modules:
   });
 
   it('redeploy picks up an edited CJS entry file', async () => {
-    // Transitive-file edits are covered by the clearAppRequireCache unit test
+    // Transitive-file edits are covered by the clearRequireCacheUnder unit test
     // below: under vitest, vite-node owns the module graph for these imports
     // (its cache is separate from require.cache), so the full
     // edit-transitive-file-and-redeploy flow is only exercisable in plain
@@ -130,8 +130,8 @@ modules:
     expect((await sim.fireWebTrigger('hook')).body).toBe('v2');
   });
 
-  it('clearAppRequireCache evicts transitively-required CJS modules (incl. realpath keys)', async () => {
-    const { clearAppRequireCache } = await import('../deployer.js');
+  it('clearRequireCacheUnder evicts transitively-required CJS modules (incl. realpath keys)', async () => {
+    const { clearRequireCacheUnder } = await import('../deployer.js');
     const { createRequire } = await import('node:module');
     const nativeRequire = createRequire(import.meta.url);
 
@@ -149,7 +149,7 @@ modules:
     await writeFile(helper, `module.exports.tag = 'v2';`, 'utf8');
     expect(nativeRequire(entry).tag).toBe('v1');
 
-    clearAppRequireCache(appDir);
+    clearRequireCacheUnder(appDir);
     expect(nativeRequire(entry).tag).toBe('v2');
   });
 
