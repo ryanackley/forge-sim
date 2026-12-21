@@ -232,7 +232,7 @@ describe('SimulatedLLM', () => {
       expect(result.models.length).toBeGreaterThanOrEqual(2);
       expect(result.models.some(m => m.model.includes('sonnet'))).toBe(true);
       expect(result.models.some(m => m.model.includes('haiku'))).toBe(true);
-      expect(result.models.every(m => m.status === 'active')).toBe(true);
+      expect(result.models.every(m => m.status === 'active' || m.status === 'deprecated')).toBe(true);
     });
 
     it('returns a copy (not internal reference)', async () => {
@@ -243,18 +243,21 @@ describe('SimulatedLLM', () => {
 
     it('matches the Forge supported-models doc exactly (parity pin)', async () => {
       // Source: https://developer.atlassian.com/platform/forge/runtime-reference/forge-llms-models/#supported-models
-      // Checked 2026-10-08. If this fails, Atlassian changed the list: update
+      // Checked 2026-12-21. If this fails, Atlassian changed the list: update
       // AVAILABLE_MODELS and this pin together.
       const result = await llm.list();
-      expect(result.models.map(m => m.model).sort()).toEqual([
-        'claude-haiku-4-5-20251001',
-        'claude-opus-4-6',
-        'claude-opus-4-7',
-        'claude-opus-4-8',
-        'claude-opus-5',
-        'claude-sonnet-4-5-20250929',
-        'claude-sonnet-4-6',
-        'claude-sonnet-5',
+      expect(result.models.map(m => `${m.model} ${m.status}`).sort()).toEqual([
+        'claude-haiku-4-5-20251001 active',
+        'claude-haiku-5-5 active',
+        'claude-opus-4-6 active',
+        'claude-opus-4-7 active',
+        'claude-opus-4-8 active',
+        'claude-opus-5 active',
+        'claude-opus-5-5 active',
+        'claude-sonnet-4-5-20250929 deprecated',
+        'claude-sonnet-4-6 active',
+        'claude-sonnet-5 active',
+        'claude-sonnet-5-5 active',
       ]);
     });
   });
