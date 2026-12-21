@@ -43,18 +43,29 @@ test.describe('Kitchen Sink Visual Regression', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
+    // The app's sample image comes from picsum.photos. Answer it here, with
+    // an image of the size the app asks for (600 by 200), so the layout does
+    // not depend on the network: when the real image was slow or missing,
+    // everything below it sat 200 pixels higher and the screenshots differed.
+    await page.route('**://picsum.photos/**', (route) =>
+      route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200"><rect width="600" height="200" fill="#ccc"/></svg>',
+      }),
+    );
     // Navigate directly to the kitchen-sink module (not the module picker)
     await page.goto(`${server.url}/module/kitchen-sink/`);
     // Wait for the app to fully render — look for a section heading
     await page.waitForSelector('text=1. Typography', { timeout: 15000 });
     // Extra settle time for fonts, charts, async components
     await page.waitForTimeout(1500);
+    await page.waitForFunction(() => [...document.images].every((img) => img.complete));
   });
 
   // ── Full page baseline ────────────────────────────────────────────
 
   test('full page render', async ({ page }) => {
-    // Mask dynamic content: random picsum image, calendar (shows today's date)
+    // Mask dynamic content: the sample image, calendar (shows today's date)
     const masks = [
       page.locator('img[src*="picsum"]'),
       page.locator('[class*="calendar"], [aria-label*="calendar"]').first(),
