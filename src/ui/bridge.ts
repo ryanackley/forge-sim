@@ -479,8 +479,8 @@ export function installBridge(): void {
  * Make sure a seam exists, WITHOUT claiming to be the live instance: only
  * publish this module's dispatcher if nothing is published yet. This is what
  * runs at module scope. The distinction matters under `vi.resetModules()`:
- * the fresh @forge/react shim imports a fresh copy of this module while the
- * test is still awaiting the ORIGINAL copy's render waiters. A copy that
+ * the next import evaluates a fresh copy of this module while the test is
+ * still awaiting the ORIGINAL copy's render waiters. A copy that
  * installed itself unconditionally would steal every frame from the copy a
  * simulator is actually attached to, and the render would hang.
  */

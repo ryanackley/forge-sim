@@ -1,12 +1,13 @@
 /**
  * Loads the REAL @forge/* packages (the ones Atlassian publishes to npm) for
- * contract-parity tests, bypassing the shim aliases in vitest.config.ts.
+ * contract-parity tests, by explicit node_modules path.
  *
  * Why this is fiddly:
  *
- *   - `import '@forge/api'` inside a test resolves to OUR shim (that's the
- *     point of the alias), so real packages must be loaded by explicit
- *     node_modules path via createRequire. They are all CJS, so require works.
+ *   - Real packages are loaded by explicit node_modules path via
+ *     createRequire, so what a contract test compares against never depends
+ *     on how the test runner resolves `@forge/<name>`. They are all CJS, so
+ *     require works.
  *   - `@forge/jira-bridge`, `@forge/confluence-bridge` and
  *     `@forge/dashboards-bridge` ship no `main` field and no root index.js —
  *     `require('@forge/jira-bridge')` fails even without aliasing. Real Forge

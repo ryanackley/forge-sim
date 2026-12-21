@@ -65,6 +65,8 @@ Most UI Kit components render with their Atlaskit equivalents. These are the exc
 - `Frame` does not load its `resource`, so it shows an empty frame.
 - `Global` renders its children in a placeholder layout with an empty sidebar. The other `@forge/react/global` components, such as Main, Sidebar and the menu items, are not mapped. Like any type the renderer does not know, each one shows as a dashed box labelled with its type name.
 
+A test, `src/__tests__/renderer-component-map.test.ts`, compares the renderer's component map with the node types the installed `@forge/react` exports and produces. It runs with `npm test`. When a new version of the package adds a component, the test fails until the component has a renderer or is listed there as unmapped.
+
 | Category | Components |
 |----------|-----------|
 | **Layout** | Box, Stack, Inline, Bleed, Pressable, Text, Heading, Frame |

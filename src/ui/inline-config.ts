@@ -29,8 +29,8 @@ export const INLINE_CONFIG_ALLOWED_TYPES = new Set<string>([
   'DatePicker',
   'RadioGroup',
   'Select',
-  'TextField',     // @forge/react renders this as 'TextField' in the doc
-  'Textfield',     // tolerate both casings
+  'TextField',     // the UI Kit 1 casing, tolerated in a hand-built doc
+  'Textfield',     // the type @forge/react emits (ui-kit-components.js)
   'TextArea',
   'Textarea',
   'UserPicker',

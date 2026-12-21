@@ -8,9 +8,10 @@
  *     using it works in Forge and crashes in forge-sim — the core parity bug.
  *   - EXTRA: a shim export the real package doesn't have. Worse in a way: code
  *     relying on it passes in forge-sim and explodes on real deploy (the
- *     Textfield/TextField trap — the real @forge/react now runs, so that trap
- *     is the package's own; see forge-react-package.test.ts, which
- *     keeps the react-specific casing checks).
+ *     Textfield/TextField trap — the real @forge/react now runs, so an import
+ *     of TextField is undefined here as it is on Forge; the renderer's
+ *     component map is checked against the package in
+ *     renderer-component-map.test.ts).
  *
  * Driven off SHIM_NAMES so a newly added shim is covered automatically; the
  * helper throws if it has no registered upstream reference.
