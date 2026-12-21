@@ -122,7 +122,7 @@ Unknown endpoint "typo-endpoint". Available endpoints: my-endpoint, analytics-en
 
 ## Dev server output
 
-When the manifest declares remotes, the dev server's startup banner includes a `JWKS:` line. In regular mode that line prints the URL with a doubled slash before `__forge`, which does not resolve. Point your backend at `http://localhost:<port>/__forge/jwks.json`, with a single slash. `--proxy` mode prints the URL correctly.
+When the manifest declares remotes, the dev server's startup banner includes a `JWKS:` line with the URL to point your backend at.
 
 The JWKS endpoint is available in both regular and `--proxy` mode.
 
