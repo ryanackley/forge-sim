@@ -118,6 +118,43 @@ describe('Loader Hooks — resolve()', () => {
       expect(warnings).toHaveLength(1);
     });
 
+    // forge-sim loads @forge/manifest itself, to validate a manifest. From an
+    // npm install its files sit under node_modules and the rule above covers
+    // them; from a checkout or a linked install they do not, and every
+    // `forge-sim dev` start warned about an import the app never made.
+    it.each(['dist/manifest-validation.js', 'src/manifest-validation.ts'])(
+      "does NOT warn when the importer is forge-sim's own %s",
+      async (file) => {
+        const repoRoot = pathResolve(import.meta.dirname, '..', '..');
+        await resolve(`@forge/own-code-test-${file.slice(0, 3)}`, {
+          parentURL: pathToFileURL(join(repoRoot, file)).href,
+        }, nextResolve);
+
+        const warnings = warnSpy.mock.calls.filter(c =>
+          String(c[0]).includes('@forge/own-code-test')
+        );
+        expect(warnings).toHaveLength(0);
+      },
+    );
+
+    it('DOES warn for an app that lives inside the forge-sim checkout', async () => {
+      // The repo's fixture apps: under src/, and still an app's own code.
+      const repoRoot = pathResolve(import.meta.dirname, '..', '..');
+      for (const [tag, file] of [
+        ['unit', 'src/__tests__/fixtures/manual-packaging-app/out/index.js'],
+        ['e2e', 'e2e/fixtures/manual-packaging-ui/out/index.js'],
+      ]) {
+        await resolve(`@forge/fixture-app-test-${tag}`, {
+          parentURL: pathToFileURL(join(repoRoot, file)).href,
+        }, nextResolve);
+      }
+
+      const warnings = warnSpy.mock.calls.filter(c =>
+        String(c[0]).includes('@forge/fixture-app-test')
+      );
+      expect(warnings).toHaveLength(2);
+    });
+
     it('does NOT warn for @forge/sql subpaths', async () => {
       await resolve('@forge/sql/out/migration', {}, nextResolve);
 
