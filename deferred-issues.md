@@ -516,3 +516,35 @@ In step 1 of `loadAuthFromEnv()` (`src/simulator.ts:1478-1492`), a stored provid
 ## `sim.reset()` keeps `sim.currentModuleKey` and `sim.currentExtension`
 
 `reset()` (`src/simulator.ts:1656-1688`) clears every store and registry, the sticky `setContext()` overrides included, but not these two test knobs, so a value one test sets survives the next test's `reset()`. While `currentModuleKey` is set it wins over the rendered module for every headless frontend call (`activeModuleKey` in `src/bridge/hosts/headless.ts:105-108`), a rendered module's `invoke()` included, and it is the module an invocation that names none is attributed to (`src/simulator.ts:690`, `src/runtime/forge-runtime.ts:223`). `currentExtension` wins over the render's placement the same way (`src/bridge/hosts/headless.ts:118`). `docs/reference/api.md:491` documents this and tells tests to unset both. Left because it was found during a documentation pass, which changed no source. A fix must decide whether `reset()` (and `sim.ui.reset()`) should clear them as it clears the sticky context, or whether they stay set by design and the docs keep the warning.
+
+## A UI Kit frontend is not built at deploy, so a broken one deploys clean
+
+`sim.deploy()` bundles the backend and reports a build failure in `errors[]`, but a UI Kit resource is only resolved to a file: it is bundled by the first `sim.ui.render()` of its module. A frontend with a syntax error or an import of an uninstalled package therefore deploys with `errors: []` and its key in `loadedResources`, and fails only when rendered, with esbuild's message and without the "declare and install it (npm install)" hint a backend build error carries. `forge deploy` builds every resource and fails on any webpack error (`@forge/bundler/out/webpack.js`). `docs/testing/README.md` (Prerequisites) says so and tells tests to render each module. Left because building every frontend at deploy adds a bundle per resource to every deploy, in suites that deploy once per test. A fix must decide whether to build at deploy always, behind an option, or only to add the install hint to the render-time error.
+
+## A half-configured `app.package` deploys
+
+`app.package.path` without `bundler: manual@2026` deploys as a source app with no warning, and `bundler: manual@2026` without `path` deploys when the sources happen to load (and otherwise fails with load errors that never mention `path`). `forge deploy` refuses both (`@forge/bundler/out/runtime.js:71` and `:125`; texts `manualBundlerPathRequired` and `packagePathOnlySupportedForManualBundler` in `out/text.js`). Left because it was found in a final pre-release pass. A fix adds the two checks to `src/manifest.ts` as error-level findings with Forge's wording.
+
+## `forge-sim dev` says "No UI modules found" when a manual-packaged frontend is not built
+
+With a manifest whose UI module names a resource directory that does not exist yet (a manual-packaged frontend before its first build), `forge-sim dev` exits with "No UI modules found / Your manifest needs a module with a resource" (`src/dev-command.ts:1450`). The manifest has the module; the build output is missing, which `sim.deploy()` reports correctly. A missing backend output directory does not stop dev. Left because it was found in a final pre-release pass. A fix must decide whether dev exits naming the missing directory or starts and waits for the build, as it does for the backend.
+
+## A handler's relative file path resolves against the host's working directory
+
+A function that reads a packaged file with a relative path, as Atlassian's manifest reference shows (`readFileSync('./file.txt')` under "Reading packaged files"), gets `ENOENT` unless the test runner or `forge-sim dev` happens to run from the directory the file is in: handlers run in the host process, whose working directory forge-sim does not change. A `__dirname`-relative path works. Left because changing a process-wide working directory around each invocation affects everything else in the process (the test runner included). A fix must decide between documenting `__dirname`, and switching the working directory for the length of an invocation.
+
+## Handler and resource files whose names start with `__` are accepted
+
+The packaging standard reserves names starting with `__` (they "cannot be used by handlers" and "cannot appear in the output directory"). A manual-packaged handler `triggers/__web.run` and a `__x.js` in a frontend directory both deploy and run with no warning. What Forge does with one is not known: no check for it was found in `@forge/manifest` or `@forge/lint`. Left for that reason. A fix is a deploy warning citing the standard.
+
+## A redeploy in `forge-sim dev` has a short window in which invokes find no resolver
+
+`beginDeployEpoch()` (`src/resolver.ts:148`) clears the dispatch closures before the new handler modules are imported (`src/deployer.ts:1036`), so an invoke that lands between the two fails with `No resolver defined for "<key>". Available: none`. The window measured about 25 ms per save (140 ms on the first). A page that loads inside it shows the app's error state until reloaded. Left because it is rare in practice: thirty saves with a page open hit it zero times. A fix swaps the dispatchers in after the imports succeed, which must keep a failed redeploy serving the previous version.
+
+## The verified `@forge/kvs` and `@forge/sql` majors are one behind npm
+
+`VERIFIED_FORGE_VERSIONS` pins `@forge/kvs` 1.6.5 and `@forge/sql` 3.0.26 (`src/forge-package-versions.ts`); `npm install` gives 2.1.5 and 4.0.13 (checked 2026-12-22). An app installed today therefore gets the deploy advisory telling it to pin to the older major, on every deploy. An app on the new majors ran its KVS, Custom Entity and SQL calls without a problem. Left because a major bump is the three-step ritual in `CLAUDE.md`, with the contract suite run against the new versions, and is a user-visible compatibility change. A fix does the bump for both packages and says so in the release notes.
+
+## `sim.fireTrigger()` hands the handler the caller's payload object
+
+An invoke payload is delivered as JSON (`wireInvokePayload` in `src/simulator.ts`), but a trigger's `data` is spread into the event the handler receives, so nested objects are the caller's own and a non-JSON value such as a `Date` arrives live. On Forge an event payload is JSON. Left because a trigger payload is written by the test as the JSON it stands for, and no app-visible difference was shown. A fix applies the same serialization in `triggerEventPayload`.
