@@ -49,7 +49,7 @@ For the complete `sim.*` surface this guide draws on, see the [programmatic API 
 ### Prerequisites
 
 - Node 22.18 or later.
-- Your app's own dependencies, installed with `npm install` in the app directory. That includes every `@forge/*` package the app imports, `@forge/resolver` among them. Each deploy bundles the app from its own `node_modules`, as `forge deploy` does. A package the app imports but has not installed fails the deploy with `Could not resolve "<package>": the app must declare and install it (npm install)`.
+- Your app's own dependencies, installed with `npm install` in the app directory. That includes every `@forge/*` package the app imports, `@forge/resolver` among them. Each deploy bundles the app from its own `node_modules`, as `forge deploy` does. A package the backend imports but has not installed fails the deploy with `Could not resolve "<package>": the app must declare and install it (npm install)`. A UI Kit frontend is bundled when it is first rendered, not at deploy, so a missing package or a syntax error in a frontend file fails `sim.ui.render()` and leaves the deploy clean. Render each UI module in at least one test.
 - forge-sim as a dev dependency of the app. The next step installs it.
 
 ### Install
