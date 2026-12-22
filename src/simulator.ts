@@ -92,6 +92,32 @@ export function triggerEventPayload(eventName: string, data: Record<string, unkn
   return { eventType: eventName, ...data };
 }
 
+/**
+ * An invoke payload as the function receives it.
+ *
+ * On Forge the caller and the function are separate processes, and the
+ * payload crosses between them as JSON: a `Date` arrives as a string, a
+ * `Map` as `{}`, `NaN` as `null`, an `undefined` field not at all, and the
+ * function gets a copy it can change without touching the caller's object.
+ * The browser host sends the payload over its socket as JSON already; this
+ * gives an in-process invoke, from a test or from a headless render, the
+ * same thing. An absent payload stays absent.
+ */
+export function wireInvokePayload(functionKey: string, payload: unknown): unknown {
+  if (payload === undefined) return undefined;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(payload);
+  } catch (err) {
+    throw new Error(
+      `sim.invoke("${functionKey}"): the payload cannot be sent as JSON ` +
+      `(${err instanceof Error ? err.message : String(err)}). ` +
+      `On Forge an invoke payload reaches the function as JSON.`,
+    );
+  }
+  return text === undefined ? undefined : JSON.parse(text);
+}
+
 export function invocationBudgetSeconds(type: string, timeoutSeconds?: number): number {
   const base = INVOCATION_LIMITS[type] ?? 25;
   if (timeoutSeconds === undefined || (type !== 'scheduledTrigger' && type !== 'consumer')) return base;
@@ -648,6 +674,7 @@ export class ForgeSimulator {
     options?: InvokeOptions
   ): Promise<any> {
     const { moduleKey, contextOverride } = parseInvokeOptions(options);
+    payload = wireInvokePayload(functionKey, payload);
 
     // Web trigger handlers expect (request, context) — NOT the resolver
     // { payload, context } convention. Real Forge has no bridge-invoke path
