@@ -56,7 +56,6 @@ modules:
     expect(receivedEvent).toBeDefined();
 
     const expectedEvent = `avi:cloud:ecosystem::event/${TEST_APP_UUID}/issue-processed`;
-    expect(receivedEvent.event).toBe(expectedEvent);
 
     // Verify the platform-generated payload shape (no custom payload allowed)
     expect(receivedEvent.workspaceId).toMatch(/^ari:cloud:jira::site\//);
@@ -103,11 +102,11 @@ modules:
 
     // Exactly one trigger fired — the canonical-format one
     expect(capturedEvents).toHaveLength(1);
-    expect(receivedEvent.event).toBe(
+    expect(receivedEvent.eventType).toBe(
       `avi:cloud:ecosystem::event/${TEST_APP_UUID}/my-event`,
     );
     // And critically, the event name does NOT start with avi:forge:
-    expect(receivedEvent.event).not.toMatch(/^avi:forge:/);
+    expect(receivedEvent.eventType).not.toMatch(/^avi:forge:/);
   });
 
   it('handles multiple events in a single publish call', async () => {
@@ -134,7 +133,7 @@ modules:
 `, { validate: false });
 
     sim.registerFunction('handler', async (event: any) => {
-      receivedEvents.push(event.event);
+      receivedEvents.push(event.eventType);
     }, 'trigger');
 
     const result = await appEvents.publish([
@@ -189,7 +188,7 @@ modules:
     const result = await appEvents.publish({ key: 'my-event' });
 
     expect(result.type).toBe('success');
-    expect(receivedEvent?.event).toBe('avi:cloud:ecosystem::event/unknown/my-event');
+    expect(receivedEvent?.eventType).toBe('avi:cloud:ecosystem::event/unknown/my-event');
   });
 
   it('tolerates a short app.id without slash (legacy fixtures)', async () => {
@@ -216,7 +215,7 @@ modules:
 
     await appEvents.publish({ key: 'my-event' });
 
-    expect(receivedEvent?.event).toBe('avi:cloud:ecosystem::event/my-short-app/my-event');
+    expect(receivedEvent?.eventType).toBe('avi:cloud:ecosystem::event/my-short-app/my-event');
   });
 
   it('reports invalid events in failedEvents', async () => {

@@ -75,6 +75,23 @@ export interface ConsumerRegistration {
   timeoutSeconds?: number;
 }
 
+/**
+ * The first argument a trigger function receives for `eventName`.
+ *
+ * Forge's payload names its event as `eventType`: every product event's
+ * payload table lists it, and so does a custom app event's
+ * (https://developer.atlassian.com/platform/forge/events-reference/app-events/).
+ * A handler subscribed to several events tells them apart by it, so a
+ * payload fired with only the fields a test cares about still carries it.
+ * The life cycle events are the exception: their documented payload has no
+ * `eventType` (https://developer.atlassian.com/platform/forge/events-reference/life-cycle/).
+ * `data` wins, so a caller can fire a payload exactly as it wrote it.
+ */
+export function triggerEventPayload(eventName: string, data: Record<string, unknown>): Record<string, unknown> {
+  if (eventName.startsWith('avi:forge:')) return { ...data };
+  return { eventType: eventName, ...data };
+}
+
 export function invocationBudgetSeconds(type: string, timeoutSeconds?: number): number {
   const base = INVOCATION_LIMITS[type] ?? 25;
   if (timeoutSeconds === undefined || (type !== 'scheduledTrigger' && type !== 'consumer')) return base;
@@ -976,6 +993,12 @@ export class ForgeSimulator {
    * - event: event-specific payload ({ issue: {...} }, { sprint: {...} }, etc.)
    * - context: standard context object
    *
+   * The payload names its event as `eventType`, as every product event and
+   * custom app event does on Forge, unless `data` supplies one. The two life
+   * cycle events (`avi:forge:installed:app`, `avi:forge:upgraded:app`) have
+   * no such field, so they get none:
+   * https://developer.atlassian.com/platform/forge/events-reference/life-cycle/
+   *
    * Overload behavior:
    * - known documented trigger names get strong payload typing
    * - arbitrary strings still work for forward-compat and experimentation
@@ -997,7 +1020,7 @@ export class ForgeSimulator {
     }
 
     const context = this.buildFunctionContext('trigger');
-    const event = { event: eventName, ...data };
+    const event = triggerEventPayload(eventName, data);
 
     // Eval-10 F10: real custom app-event deliveries carry per-subscriber
     // `context` (cloudId + the RECEIVING trigger's moduleKey + userAccess)

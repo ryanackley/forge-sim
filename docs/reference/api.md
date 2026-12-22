@@ -320,7 +320,7 @@ Registers a consumer handler for a queue key. `registration` says what a deliver
 ```typescript no-check
 sim.fireTrigger(event: string, data?: object): Promise<any[]>
 ```
-Fires a product event trigger. Known event names have typed `data`. Each trigger subscribed to the event is called with `(event, context)`, where `event` is `{ event: <name>, ...data }` and `context` is `{ installContext, license? }`. For a custom app event (`avi:cloud:ecosystem::event/...`), `event` also carries a `contextToken` and a `context` holding `cloudId`, the receiving trigger's `moduleKey` and `userAccess`, unless `data` provides them.
+Fires a product event trigger. Known event names have typed `data`. Each trigger subscribed to the event is called with `(event, context)`, where `event` is `{ eventType: <name>, ...data }` and `context` is `{ installContext, license? }`. An `eventType` in `data` is kept as written. The life cycle events `avi:forge:installed:app` and `avi:forge:upgraded:app` get `data` alone, because their payload has no `eventType` on Forge. Before 1.0 the payload carried the name as `event`, a key Forge does not send; a handler that read `event.event` must read `event.eventType`. For a custom app event (`avi:cloud:ecosystem::event/...`), `event` also carries a `contextToken` and a `context` holding `cloudId`, the receiving trigger's `moduleKey` and `userAccess`, unless `data` provides them.
 
 The promise resolves with one entry per matching trigger. An entry is the handler's return value, or `{ error }` when the handler throws or is not loaded. A failing handler does not reject the promise. An event that no trigger subscribes to resolves `[]` and logs a warning. The call throws only when no manifest is loaded.
 
