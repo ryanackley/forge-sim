@@ -220,7 +220,7 @@ Mocks and context set in a `beforeAll` must be set again after each reset.
 - A deploy whose build fails changes nothing, even with `reset: true`. The previous version keeps running. A `translations:` bundle that `forge deploy` would refuse counts as a failed build.
 - `deploy(appDir, { reset: true })` runs `sim.reset()` once the build succeeds, then `afterReset`, then wires the new version.
 - A deploy without `reset` keeps the app's data and test setup: storage, SQL tables, object store contents, queue history, mocks, the sticky context, logs and UI state. It replaces the wiring with the new version's:
-  - the manifest, module routing, web trigger modules, remotes and auth providers. A web trigger URL whose module is gone is dropped. Stored provider tokens stay.
+  - the manifest, module routing, the file each UI module's resource resolves to, web trigger modules, remotes and auth providers. A web trigger URL whose module is gone is dropped. Stored provider tokens stay.
   - resolver functions, other functions and queue consumers, registered again from the new code. A consumer replaces the previous one for its queue.
   - entity schemas from `app.storage.entities`, registered again. An entity removed from the manifest keeps its schema until a reset.
   - environment variables. `process.env` is restored, `.forge-sim/variables.json` is read again and the variables are injected again.

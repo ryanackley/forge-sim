@@ -340,11 +340,15 @@ export class ForgeSimulator {
    */
   setAppDir(dir: string): void {
     this.appDir = dir;
+    this.ui.forgetResolvedResources();
   }
 
   loadManifestData(manifest: ParsedManifest): void {
     this.manifest = manifest;
     this.moduleRouting.clear();
+    // The file each module's resource resolved to came from the manifest
+    // this one replaces.
+    this.ui.forgetResolvedResources();
     // Do NOT clear resolverOwnership here. Ownership is populated from the
     // loaded handler code (deployer step 3), which this method never touches,
     // and deploy() calls loadManifestData AFTER registering ownership. Clearing

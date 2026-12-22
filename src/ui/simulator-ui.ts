@@ -247,7 +247,7 @@ export class SimulatorUI {
    */
   private hostState = new HostStateStore();
 
-  /** Cached resource file paths (so we don't re-resolve on refresh) */
+  /** Resolved resource file per module, so a refresh does not resolve again. Dropped by forgetResolvedResources(). */
   private resolvedResources = new Map<string, string>();
   /** Modules whose resolved resource is a manual-packaged (prebuilt) bundle. */
   private prebuiltResources = new Set<string>();
@@ -1677,6 +1677,24 @@ export class SimulatorUI {
 
   // ── Reset ─────────────────────────────────────────────────────────────
 
+  /**
+   * Forget which file each module's resource resolved to.
+   *
+   * A resolution belongs to one manifest in one app directory. Whatever
+   * replaces either calls this (a deploy with or without `reset`, a
+   * `loadManifest()`, a reset), so the next render resolves again: a
+   * manifest that now names another file, another app deployed under the
+   * same module key, or a prebuilt frontend rebuilt under new bundle file
+   * names is what gets drawn. Rendered documents and the rest of the UI
+   * state are not touched.
+   */
+  forgetResolvedResources(): void {
+    this.resolvedResources.clear();
+    this.prebuiltResources.clear();
+    this.prebuiltScriptPaths.clear();
+    this.prebuiltResourceDirs.clear();
+  }
+
   /** Reset UI state (ForgeDoc, bridge calls, module docs). Does NOT disconnect simulator. */
   reset(): void {
     resetBridge();
@@ -1685,13 +1703,7 @@ export class SimulatorUI {
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
     this.hostState.clear();
-    // Clear the moduleKey→resourcePath cache. Without this, a reset+redeploy
-    // sequence that changes a resource path (e.g. renaming foo.jsx → foo.tsx
-    // in the manifest) keeps serving the stale path. Tracked as N1.
-    this.resolvedResources.clear();
-    this.prebuiltResources.clear();
-    this.prebuiltScriptPaths.clear();
-    this.prebuiltResourceDirs.clear();
+    this.forgetResolvedResources();
     this.viewEventListeners.clear();
     this.activeModuleKey = null;
     // Clear the per-render resolver context overlay — UI is gone, so post-
@@ -1709,10 +1721,7 @@ export class SimulatorUI {
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
     this.hostState.clear();
-    this.resolvedResources.clear();
-    this.prebuiltResources.clear();
-    this.prebuiltScriptPaths.clear();
-    this.prebuiltResourceDirs.clear();
+    this.forgetResolvedResources();
     this.moduleListeners.clear();
     this.viewEventListeners.clear();
     if (this.viewEventUnbind) {
