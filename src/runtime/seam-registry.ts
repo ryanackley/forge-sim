@@ -90,12 +90,12 @@ export const FETCH_DESCRIPTORS: Readonly<Record<string, FetchDescriptorSpec>> = 
   // ── Storage ──────────────────────────────────────────────────────────────
   kvs: {
     owner: '@forge/kvs',
-    source: 'kvs/out/index.js:12 (proxy fast path) and :25 (default path)',
+    source: 'kvs/out/index.js:17 (proxy fast path) and :28 (default path)',
     summary: 'KVS and the Custom Entity Store — /api/v1/{get,set,delete,query,entity/*,secret/*,batch/*}',
   },
   sql: {
     owner: '@forge/sql',
-    source: 'sql/out/sql.js:14, via @forge/api __fetchProduct',
+    source: 'sql/out/sql.js:26, via @forge/api __fetchProduct',
     summary: 'Forge SQL — /api/v1/execute and /api/v1/execute/ddl',
   },
   os: {
@@ -229,7 +229,7 @@ export const RUNTIME_FIELDS: Readonly<Record<string, RuntimeFieldSpec>> = {
   },
   tracing: {
     readers: ['@forge/kvs', '@forge/llm'],
-    source: 'kvs/out/index.js:10, llm/out/llm-client.js:6',
+    source: 'kvs/out/index.js:16, llm/out/llm-client.js:6',
     summary: 'B3 trace ids (traceId, spanId) stamped on outbound x-b3-* headers.',
     when: 'import',
     plan: 'populate',
@@ -237,17 +237,17 @@ export const RUNTIME_FIELDS: Readonly<Record<string, RuntimeFieldSpec>> = {
   },
   kvs: {
     readers: ['@forge/kvs'],
-    source: 'kvs/out/index.js:9-10 (gate: runtime.kvs.url && runtime.kvs.host)',
+    source: 'kvs/out/index.js:14-15 (gate: runtime.kvs.url && runtime.kvs.host)',
     summary: 'KVS service url/host. Setting both switches @forge/kvs onto its proxy "fast path": descriptor {type:"kvs"} plus Authorization/Host/x-b3-* headers, instead of the default {type:"kvs", provider:"app", remote:"kvs"}.',
-    when: 'import',
+    when: 'call',
     plan: 'omit',
-    note: 'DELIBERATELY ABSENT. Three reasons: (1) the default branch is already what globals.ts routes and what entity-store-e2e.test.ts proves; (2) the branch is chosen once at import (index.js:32) and destructures proxy/tracing into a closure, so a package first imported mid-invocation would freeze that invocation\'s token and trace ids into every later call; (3) the gate checks only kvs.url/kvs.host then dereferences proxy.token and tracing.traceId unguarded, so a partial population is a TypeError at import.',
+    note: 'DELIBERATELY ABSENT. Two reasons: (1) the default branch is already what globals.ts routes and what entity-store-e2e.test.ts proves; (2) the gate checks only kvs.url/kvs.host then dereferences proxy.token and tracing.traceId unguarded, so a partial population is a TypeError on the first KVS call. @forge/kvs 2.x reads the gate on every call (index.js:14). 1.x read it once, at import, and destructured proxy/tracing into a closure, and an app may still bundle 1.x: a value populated here would freeze one invocation\'s token and trace ids into every later call of such an app.',
   },
   proxy: {
     readers: ['@forge/kvs'],
-    source: 'kvs/out/index.js:10 (reads .token)',
+    source: 'kvs/out/index.js:16,21 (reads .token)',
     summary: 'Egress-proxy bearer token for the KVS fast path. Only read when `kvs` is set.',
-    when: 'import',
+    when: 'call',
     plan: 'noop',
     note: 'structurally present — ProxyInfo is a REQUIRED ForgeRuntime field — but carries an inert token; nothing ever reads it while `kvs` stays omitted, and there is no proxy to authenticate against locally',
   },

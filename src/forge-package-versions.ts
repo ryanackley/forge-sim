@@ -40,7 +40,7 @@ import type { ManifestWarning } from './manifest.js';
  */
 export const VERIFIED_FORGE_VERSIONS: Record<string, string> = {
   '@forge/api': '8.2.0',
-  '@forge/kvs': '1.6.5',
+  '@forge/kvs': '2.1.5',
   '@forge/events': '3.0.7',
   '@forge/resolver': '2.0.2',
   '@forge/react': '12.4.0',
@@ -54,7 +54,7 @@ export const VERIFIED_FORGE_VERSIONS: Record<string, string> = {
   // Not shimmed — apps use the real CJS package, which we service through the
   // `global.__forge_fetch__` bridge. Still worth pinning: the bridge protocol
   // (and the migrationRunner singleton quirk in deployer.ts) is version-coupled.
-  '@forge/sql': '3.0.26',
+  '@forge/sql': '4.0.13',
   // Not a runtime package at all: Forge's own bundler, kept as the pinned
   // SPECIFICATION our esbuild config is contract-tested against
   // (bundler-spec-contract.test.ts reads its webpack config off the installed

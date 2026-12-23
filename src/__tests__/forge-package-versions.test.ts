@@ -123,7 +123,7 @@ describe('deploy-time version advisory', () => {
   it('reports one warning per mismatched package', () => {
     const warnings = checkAppForgeVersions(appDir, {
       '@forge/api': '^7.0.0',
-      '@forge/kvs': '^2.0.0',
+      '@forge/kvs': '^1.0.0',
       '@forge/events': '^3.0.0', // matches — must not warn
     });
     expect(warnings).toHaveLength(2);

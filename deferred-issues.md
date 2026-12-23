@@ -541,10 +541,6 @@ The packaging standard reserves names starting with `__` (they "cannot be used b
 
 `beginDeployEpoch()` (`src/resolver.ts:148`) clears the dispatch closures before the new handler modules are imported (`src/deployer.ts:1036`), so an invoke that lands between the two fails with `No resolver defined for "<key>". Available: none`. The window measured about 25 ms per save (140 ms on the first). A page that loads inside it shows the app's error state until reloaded. Left because it is rare in practice: thirty saves with a page open hit it zero times. A fix swaps the dispatchers in after the imports succeed, which must keep a failed redeploy serving the previous version.
 
-## The verified `@forge/kvs` and `@forge/sql` majors are one behind npm
-
-`VERIFIED_FORGE_VERSIONS` pins `@forge/kvs` 1.6.5 and `@forge/sql` 3.0.26 (`src/forge-package-versions.ts`); `npm install` gives 2.1.5 and 4.0.13 (checked 2026-12-22). An app installed today therefore gets the deploy advisory telling it to pin to the older major, on every deploy. An app on the new majors ran its KVS, Custom Entity and SQL calls without a problem. Left because a major bump is the three-step ritual in `CLAUDE.md`, with the contract suite run against the new versions, and is a user-visible compatibility change. A fix does the bump for both packages and says so in the release notes.
-
 ## `sim.fireTrigger()` hands the handler the caller's payload object
 
 An invoke payload is delivered as JSON (`wireInvokePayload` in `src/simulator.ts`), but a trigger's `data` is spread into the event the handler receives, so nested objects are the caller's own and a non-JSON value such as a `Date` arrives live. On Forge an event payload is JSON. Left because a trigger payload is written by the test as the JSON it stands for, and no app-visible difference was shown. A fix applies the same serialization in `triggerEventPayload`.
