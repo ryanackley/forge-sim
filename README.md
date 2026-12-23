@@ -132,7 +132,7 @@ The first command auto-starts a background daemon; state persists across calls (
 For AI agents that support [Model Context Protocol](https://modelcontextprotocol.io/), forge-sim exposes the same operations as MCP tools:
 
 <!-- BEGIN:STATS_COMPACT -->
-2,832 tests · 41 MCP tools · 4 MCP resources
+3,588 tests · 41 MCP tools · 4 MCP resources
 <!-- END:STATS_COMPACT -->
 
 ```bash
@@ -234,9 +234,9 @@ npm run docs:stats:check    # CI guard — fails if stats are stale
 ```
 
 <!-- BEGIN:STATS -->
-**2,832 tests** across **152** test files
-(2,666 core / 145 files
-+ 166 renderer / 7 files)
+**3,588 tests** across **206** test files
+(3,411 core / 198 files
++ 177 renderer / 8 files)
 
 **41 MCP tools** + **4 resources**
 <!-- END:STATS -->

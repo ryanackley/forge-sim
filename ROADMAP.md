@@ -128,9 +128,9 @@ For the full history, see `git log`. Highlights of the last few weeks:
 ## Test suite
 
 <!-- BEGIN:STATS -->
-**2,832 tests** across **152** test files
-(2,666 core / 145 files
-+ 166 renderer / 7 files)
+**3,588 tests** across **206** test files
+(3,411 core / 198 files
++ 177 renderer / 8 files)
 
 **41 MCP tools** + **4 resources**
 <!-- END:STATS -->

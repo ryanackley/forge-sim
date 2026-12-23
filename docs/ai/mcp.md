@@ -78,7 +78,7 @@ You can run `forge-sim dev` and an MCP session against the same app directory at
 ## Tools
 
 <!-- BEGIN:STATS_COMPACT -->
-2,832 tests · 41 MCP tools · 4 MCP resources
+3,588 tests · 41 MCP tools · 4 MCP resources
 <!-- END:STATS_COMPACT -->
 
 Where the [Tools HTTP API](../local-development/dev-tools.md#http-api) has an equivalent route, it uses the same field names as these tools (`triggerKey`, `queueKey`, `events`, `{ value }`). It covers fewer tools and options, though. For example, its SQL route takes no bind params, its invoke route takes no `extension`, and its render route takes no `projectKey` or `macroConfig`. Check the HTTP API reference before reusing a tool's arguments.
