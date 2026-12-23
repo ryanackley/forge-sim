@@ -3,10 +3,10 @@
  */
 
 export { ForgeSimulator, createSimulator } from './simulator.js';
-export type { LoadAuthResult, LogEntry } from './simulator.js';
+export type { LoadAuthResult, UnloadAuthResult, LogEntry } from './simulator.js';
 export type { ConsoleLine } from './console-capture.js';
-export { SimulatedForgeSQL } from './forge-sql.js';
-export type { ForgeSQLOptions } from './forge-sql.js';
+export { SimulatedForgeSQL, SqlRestoreError } from './forge-sql.js';
+export type { ForgeSQLOptions, SqlRestoreSummary } from './forge-sql.js';
 /** @deprecated Use UnifiedKVS instead */
 export { UnifiedKVS as SimulatedEntityStore } from './kvs.js';
 export { FunctionRegistry } from './function-registry.js';
@@ -20,9 +20,13 @@ export type { EntitySchema, IndexDefinition, EntityStoreDump, StoredEntry } from
 export { UnifiedKVS as SimulatedKVS } from './kvs.js';
 export { SimulatedQueue, SimulatedQueueInstance } from './queue.js';
 export { SimulatedResolver } from './resolver.js';
-export { SimulatedProductApi, route, mockResponse, MOCK_RESPONSE_MARKER } from './product-api.js';
+// NOTE: the string-returning `route` helper is intentionally no longer
+// exported (0.2 breaking change) — real @forge/api rejects plain-string
+// paths, so it only produced values that fail in production. Import `route`
+// from '@forge/api' instead; forge-sim serves the real implementation.
+export { SimulatedProductApi, mockResponse, MOCK_RESPONSE_MARKER } from './product-api.js';
 export type { MockResponseTag } from './product-api.js';
-export { parseManifest, parseManifestContent } from './manifest.js';
+export { parseManifest, parseManifestContent, runtimePermissions, contextModuleKey, appUuid, CUSTOM_FIELD_MODULE_TYPES } from './manifest.js';
 export { deploy, DeployError } from './deployer.js';
 export type { DeployOptions, DeployResult, DeployScheduledTriggerFire } from './deployer.js';
 export type { TypeCheckError } from './type-checker.js';
@@ -101,8 +105,33 @@ export type {
 // UI rendering (SimulatorUI is the primary API — access via sim.ui.*)
 export { SimulatorUI } from './ui/index.js';
 export type { ForgeDoc, BridgeCall } from './ui/index.js';
-export { buildForgeContext, buildDefaultContext } from './context.js';
-export type { ForgeContext, RenderContextOptions, ContextOverride } from './context.js';
+export { buildForgeContext, buildDefaultContext, themeState, customFieldId, customFieldTypeAri, contextIssueKey } from './context.js';
+export type { ForgeContext, ForgeThemeState, ForgeColorMode, RenderContextOptions, ContextOverride } from './context.js';
+// The module-type registry: one descriptor per Forge module type
+// (docs/reference/module-types.md).
+export {
+  MODULE_TYPE_DESCRIPTORS,
+  KNOWN_BARE_MODULE_TYPES,
+  moduleTypeDescriptor,
+  placementOf,
+  hostStateOf,
+  describeFrame,
+  frameOrder,
+  splitModule,
+  HostStateStore,
+  recordSubmit,
+  sampleFieldValue,
+} from './module-types/index.js';
+export type {
+  ModuleTypeDescriptor,
+  EntryPointName,
+  PlacementKind,
+  EntryPointSpec,
+  MainResourceSpec,
+  FrameInput,
+  HostStateSpec,
+  KnownBareModuleType,
+} from './module-types/index.js';
 
 // Backward-compat UI exports (deprecated — prefer sim.ui.*)
 export {
@@ -158,11 +187,13 @@ export type {
   ManifestWebTrigger,
   ManifestWebTriggerOutput,
   ManifestUIModule,
+  RuntimePermissions,
 } from './manifest.js';
 
 export { I18nStore } from './i18n-store.js';
 export { ExternalAuthStore, loadProviderSecrets, saveProviderSecrets } from './external-auth-store.js';
-export type { I18nInfoConfig, TranslationResource, GetTranslationsResult } from './i18n-store.js';
+export type { I18nInfoConfig, TranslationResource, GetTranslationsResult, I18nInfo, I18nBundle } from './i18n-store.js';
+export { I18nBundleError, buildI18nBundle } from './i18n-bundle.js';
 export { SimulatedLLM, LlmApiError } from './llm.js';
 export type { LlmPrompt, LlmResponse, LlmStreamResponse, LlmMessage, LlmChoice, LlmTool, LlmToolCall, ModelListResponse, ModelInfo, MockLlmResponse } from './llm.js';
 export { SimulatedRealtime } from './realtime.js';

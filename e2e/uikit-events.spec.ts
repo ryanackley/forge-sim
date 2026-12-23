@@ -25,14 +25,12 @@ test.describe('UIKit Events', () => {
   test.beforeAll(async () => {
     server = await startForgeSimDev({
       appDir: resolve(__dirname, 'fixtures/uikit-events'),
-      port: 19530,
-      wsPort: 19531,
       timeoutMs: 45_000,
     });
   });
 
-  test.afterAll(() => {
-    server?.stop();
+  test.afterAll(async () => {
+    await server?.stop();
   });
 
   // Helper: navigate and wait for the app to render
@@ -167,6 +165,29 @@ test.describe('UIKit Events', () => {
     await expect(page.getByText('table-clicked:beta')).toBeVisible({ timeout: 5_000 });
   });
 
+  // ── 7b. DynamicTable edge states ─────────────────────────────────────
+
+  test('empty DynamicTable renders its header with no body rows', async ({ page }) => {
+    await loadApp(page);
+
+    // Atlaskit DynamicTable derives its test ids from the one we pass
+    // (`<testId>--table`, `--head--cell`, `--loadingSpinner`, ...).
+    const table = page.getByTestId('table-empty--table');
+    await expect(table).toBeVisible();
+    await expect(table.locator('th')).toHaveCount(2);
+    await expect(table.locator('th').nth(0)).toHaveText('Name');
+    await expect(table.locator('th').nth(1)).toHaveText('Value');
+    await expect(table.locator('tbody tr')).toHaveCount(0);
+  });
+
+  test('loading DynamicTable shows a spinner', async ({ page }) => {
+    await loadApp(page);
+
+    await expect(page.getByTestId('table-loading--loadingSpinner')).toBeVisible();
+    // The plain empty table above must not be in a loading state.
+    await expect(page.getByTestId('table-empty--loadingSpinner')).toHaveCount(0);
+  });
+
   // ── 8. RadioGroup onChange ───────────────────────────────────────────
 
   test('RadioGroup onChange updates on selection', async ({ page }) => {
@@ -238,5 +259,46 @@ test.describe('UIKit Events', () => {
 
     // The content should reflect the typed text
     await expect(page.getByText(/editor-content:.*Hello editor.*world/)).toBeVisible({ timeout: 5_000 });
+  });
+
+  // ── 12. Popup: the app owns the open state ───────────────────────────
+
+  test('Popup opens from the app\'s trigger and closes on a click outside', async ({ page }) => {
+    await loadApp(page);
+
+    await expect(page.getByText('popup-open:false popup-closes:0')).toBeVisible();
+    await expect(page.getByText('popup-content')).toHaveCount(0);
+
+    // The trigger is the button the app wrote, and the only one with this name.
+    const trigger = page.getByRole('button', { name: 'Toggle popup' });
+    await expect(trigger).toHaveCount(1);
+    await trigger.click();
+    await expect(page.getByText('popup-open:true popup-closes:0')).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText('popup-content')).toBeVisible({ timeout: 5_000 });
+
+    // The trigger closes it through the app's own onClick, not through onClose.
+    await trigger.click();
+    await expect(page.getByText('popup-open:false popup-closes:0')).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText('popup-content')).toHaveCount(0);
+
+    // A click elsewhere on the page reaches the app as onClose.
+    await trigger.click();
+    await expect(page.getByText('popup-content')).toBeVisible({ timeout: 5_000 });
+    await page.getByText('UIKit Events E2E').click();
+    await expect(page.getByText('popup-open:false popup-closes:1')).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText('popup-content')).toHaveCount(0);
+  });
+
+  // ── 13. Comment: avatar and body ─────────────────────────────────────
+
+  test('Comment draws the avatar and the body the app passed', async ({ page }) => {
+    await loadApp(page);
+
+    const comment = page.locator('text=comment-test').locator('..');
+    await expect(comment.getByText('Alice Chen')).toBeVisible();
+    await expect(comment.getByText('comment-avatar')).toBeVisible();
+    await expect(comment.getByText('comment-body')).toBeVisible();
+    // An unknown node type is drawn as a dashed box labelled with this mark.
+    await expect(page.getByText('⚠')).toHaveCount(0);
   });
 });

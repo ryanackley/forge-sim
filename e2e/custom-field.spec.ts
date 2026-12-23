@@ -10,7 +10,7 @@
  * Run with: npx playwright test custom-field.spec.ts --project=bridge --headed
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { startForgeSimDev, type DevServerInstance } from './helpers/forge-sim-harness';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,19 +20,27 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 test.describe('Custom Fields', () => {
   test.describe.configure({ mode: 'serial' });
 
+  // The combined page is ForgeSimModulePage (Atlaskit React) since 664b6bd:
+  // mode tabs are plain <button>s carrying `aria-pressed`, and each mode's
+  // content iframe is identified by `title="<baseKey> (<Label>)"`. There are
+  // no `.cf-tab` classes or `#cf-view` ids any more — match the same
+  // accessibility contract the renderer's own module-page tests assert on.
+  const viewTab = (page: Page) => page.getByRole('button', { name: 'View', exact: true });
+  const editTab = (page: Page) => page.getByRole('button', { name: 'Edit', exact: true });
+  const modeFrame = (page: Page, label: string) =>
+    page.frameLocator(`iframe[title="priority-score (${label})"]`);
+
   let server: DevServerInstance;
 
   test.beforeAll(async () => {
     server = await startForgeSimDev({
       appDir: resolve(__dirname, 'fixtures/custom-field'),
-      port: 19540,
-      wsPort: 19541,
       timeoutMs: 45_000,
     });
   });
 
-  test.afterAll(() => {
-    server?.stop();
+  test.afterAll(async () => {
+    await server?.stop();
   });
 
   // ── Module picker ───────────────────────────────────────────────────
@@ -50,9 +58,9 @@ test.describe('Custom Fields', () => {
   test('combined page renders with View and Edit tabs', async ({ page }) => {
     await page.goto(`${server.url}/module/priority-score/`);
 
-    await expect(page.locator('.cf-tab[data-mode="view"]')).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator('.cf-tab[data-mode="edit"]')).toBeVisible();
-    await expect(page.locator('.cf-tab[data-mode="view"]')).toHaveClass(/active/);
+    await expect(viewTab(page)).toBeVisible({ timeout: 10_000 });
+    await expect(editTab(page)).toBeVisible();
+    await expect(viewTab(page)).toHaveAttribute('aria-pressed', 'true');
   });
 
   // ── View sub-module ─────────────────────────────────────────────────
@@ -90,6 +98,28 @@ test.describe('Custom Fields', () => {
     await page.waitForTimeout(500);
   });
 
+  // ── Entry-point context ─────────────────────────────────────────────
+  // One manifest module, two entry points: the frame is addressed as
+  // priority-score--view but the context says moduleKey priority-score,
+  // entryPoint view, and a customfield_<n> id, as Jira's does.
+
+  test('view context reports the manifest key, the entry point and a field id', async ({ page }) => {
+    await page.goto(`${server.url}/module/priority-score--view/`);
+    await expect(page.getByText('module:priority-score', { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText('entry:view', { exact: true })).toBeVisible();
+    await expect(page.getByText(/^field:customfield_\d{5}$/)).toBeVisible();
+  });
+
+  test('a saved value is the view\'s value on the next load', async ({ page }) => {
+    await page.goto(`${server.url}/module/priority-score--edit/`);
+    await expect(page.getByText('Edit Score:')).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('textbox').first().fill('64');
+    await page.getByRole('button', { name: 'Save' }).click();
+
+    await page.goto(`${server.url}/module/priority-score--view/`);
+    await expect(page.getByText('current-value:64', { exact: true })).toBeVisible({ timeout: 20_000 });
+  });
+
   // ── Iframe tests (headed only) ─────────────────────────────────────
   // These require --headed because headless Chromium hits
   // ERR_INSUFFICIENT_RESOURCES with Atlaskit's dependency count.
@@ -100,39 +130,39 @@ test.describe('Custom Fields', () => {
     test('combined page view iframe renders', async ({ page }) => {
       await page.goto(`${server.url}/module/priority-score/`);
 
-      const viewFrame = page.frameLocator('#cf-view');
+      const viewFrame = modeFrame(page, 'View');
       await expect(viewFrame.getByText('Score:')).toBeVisible({ timeout: 30_000 });
     });
 
     test('combined page edit tab loads and renders', async ({ page }) => {
       await page.goto(`${server.url}/module/priority-score/`);
 
-      const viewFrame = page.frameLocator('#cf-view');
+      const viewFrame = modeFrame(page, 'View');
       await expect(viewFrame.getByText('Score:')).toBeVisible({ timeout: 30_000 });
 
-      await page.locator('.cf-tab[data-mode="edit"]').click();
-      await expect(page.locator('.cf-tab[data-mode="edit"]')).toHaveClass(/active/);
+      await editTab(page).click();
+      await expect(editTab(page)).toHaveAttribute('aria-pressed', 'true');
 
-      const editFrame = page.frameLocator('#cf-edit');
+      const editFrame = modeFrame(page, 'Edit');
       await expect(editFrame.getByText('Edit Score:')).toBeVisible({ timeout: 30_000 });
     });
 
     test('submit from edit switches to view tab', async ({ page }) => {
       await page.goto(`${server.url}/module/priority-score/`);
 
-      const viewFrame = page.frameLocator('#cf-view');
+      const viewFrame = modeFrame(page, 'View');
       await expect(viewFrame.getByText('Score:')).toBeVisible({ timeout: 30_000 });
 
-      await page.locator('.cf-tab[data-mode="edit"]').click();
+      await editTab(page).click();
 
-      const editFrame = page.frameLocator('#cf-edit');
+      const editFrame = modeFrame(page, 'Edit');
       await expect(editFrame.getByText('Edit Score:')).toBeVisible({ timeout: 30_000 });
 
       const textfield = editFrame.getByRole('textbox').first();
       await textfield.fill('42');
       await editFrame.getByRole('button', { name: 'Save' }).click();
 
-      await expect(page.locator('.cf-tab[data-mode="view"]')).toHaveClass(/active/, { timeout: 5_000 });
+      await expect(viewTab(page)).toHaveAttribute('aria-pressed', 'true', { timeout: 5_000 });
     });
   });
 });

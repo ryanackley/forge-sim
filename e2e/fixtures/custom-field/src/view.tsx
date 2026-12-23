@@ -16,6 +16,9 @@ const View = () => {
       <Text testId="view-label">Score:</Text>
       <Badge appearance="primary">{String(fieldValue)}</Badge>
       <Text testId="view-value">current-value:{String(fieldValue)}</Text>
+      <Text testId="view-module">module:{String(context?.moduleKey)}</Text>
+      <Text testId="view-entry">entry:{String(context?.extension?.entryPoint)}</Text>
+      <Text testId="view-field">field:{String(context?.extension?.fieldId)}</Text>
     </Stack>
   );
 };

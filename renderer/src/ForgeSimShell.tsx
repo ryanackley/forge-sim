@@ -710,6 +710,13 @@ function ShellInner({ initialColorMode }: ShellInnerProps) {
             onColorModeChange={handleColorModeChange}
             onSearchUsers={handleSearchUsers}
             onActingUserChange={handleActingUserChange}
+            onDashboardRefresh={moduleType === 'jira:dashboardGadget'
+              ? (origin) => {
+                  // The dev server plans the refresh; this frame reloads or
+                  // gets the event through its own bridge like any other.
+                  rpc('gadgetRefresh', origin === 'gadget' ? { gadget: moduleKey } : {}).catch(() => {});
+                }
+              : undefined}
           />
 
           <div

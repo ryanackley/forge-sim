@@ -27,17 +27,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SHIM_NAMES, shimFileBase } from '../shims/shim-registry.js';
 
-const SHIMS = [
-  'forge-resolver',
-  'forge-api',
-  'forge-kvs',
-  'forge-events',
-  'forge-react',
-  'forge-bridge',
-  'forge-jira-bridge',
-  'forge-confluence-bridge',
-  'forge-dashboards-bridge',
-] as const;
+// Derived, never hand-listed: a shim removed by the bare-seam migration must
+// drop out of here automatically. The hardcoded version silently kept passing
+// against ORPHANED dist/ files after its shims were deleted (tsc leaves stale
+// output behind), which is exactly the zombie `forge-sim/shims/forge-kvs` an
+// upgrading user would have resolved instead of getting a clean error. The
+// build now cleans dist first, and this list follows the registry.
+const SHIMS = SHIM_NAMES.map(shimFileBase);
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
 const TESTING_DOC = join(REPO_ROOT, 'docs', 'testing', 'README.md');
@@ -80,6 +76,17 @@ describe('package.json exports map — shim contract', () => {
     expect(PACKAGE_JSON.exports['.']).toBeDefined();
     expect(PACKAGE_JSON.exports['.'].require).toBeUndefined();
   });
+
+  it('"./setup" resolves under CommonJS conditions too (Jest resolves setupFiles that way)', () => {
+    // Jest looks up `setupFiles` entries with the conditions require / node /
+    // default, whatever mode the tests run in, and then loads the file it
+    // found as an ES module. With only an "import" condition the lookup
+    // fails with "Module forge-sim/setup in the setupFiles option was not
+    // found". "default" must come last: conditions match in key order.
+    const setup = PACKAGE_JSON.exports['./setup'];
+    expect(setup.default).toBe(setup.import);
+    expect(Object.keys(setup).at(-1)).toBe('default');
+  });
 });
 
 describe('docs/testing/README.md — bundler snippet drift', () => {
@@ -91,13 +98,24 @@ describe('docs/testing/README.md — bundler snippet drift', () => {
     expect(content).not.toMatch(/require\.resolve\(\s*['"`]forge-sim['"`]\s*\)/);
   });
 
-  it('aliases @forge/api via the recommended subpath export', () => {
-    expect(content).toContain(`'@forge/api':`);
-    expect(content).toMatch(/['"]forge-sim\/shims\/forge-api['"]/);
+  it('does not alias the packages that now run for real', () => {
+    // Every backend package moved to PASSTHROUGH_OK by the bare-seam
+    // migration: aliasing one would break module resolution, so the docs
+    // must not show it. (`@forge/bridge/realtime` is the FRONTEND surface
+    // and keeps its alias, hence the word-boundary-ish patterns below.)
+    for (const gone of ['forge-api', 'forge-kvs', 'forge-llm', 'forge-object-store', 'forge-events', 'forge-bridge', 'forge-bridge-realtime', 'forge-react', 'forge-react-router', 'forge-jira-bridge', 'forge-confluence-bridge', 'forge-dashboards-bridge']) {
+      // Scoped to alias-map syntax (`': 'forge-sim/shims/x'`) so prose that
+      // MENTIONS the old path — the upgrade note telling readers to delete
+      // exactly that line — doesn't trip it.
+      expect(content, `docs still alias ${gone}`).not.toMatch(
+        new RegExp(`:\\s*'forge-sim/shims/${gone}'`),
+      );
+    }
   });
 
-  it('aliases @forge/resolver via the recommended subpath export', () => {
-    expect(content).toMatch(/['"]forge-sim\/shims\/forge-resolver['"]/);
+  it('does not alias @forge/resolver either (the real package runs, no seam needed)', () => {
+    expect(content).not.toMatch(/:\s*'forge-sim\/shims\/forge-resolver'/);
+    expect(content).not.toMatch(/['"]\^?@forge\/resolver\$?['"]\s*:/);
   });
 
   it('does not compute a SHIMS dir variable with path math anymore', () => {
@@ -138,8 +156,12 @@ describe('skills/forge-local-dev/SKILL.md — bundler snippet drift', () => {
     expect(content).not.toMatch(/require\.resolve\(\s*['"`]forge-sim['"`]\s*\)/);
   });
 
-  it('aliases @forge/api via the recommended subpath export', () => {
-    expect(content).toMatch(/['"]forge-sim\/shims\/forge-api['"]/);
+  it('does not alias the packages that now run for real', () => {
+    for (const gone of ['forge-api', 'forge-kvs', 'forge-llm', 'forge-object-store', 'forge-events']) {
+      expect(content, `skill doc still aliases ${gone}`).not.toMatch(
+        new RegExp(`:\\s*'forge-sim/shims/${gone}'`),
+      );
+    }
   });
 
   it('does not compute a SHIMS dir variable with path math anymore', () => {

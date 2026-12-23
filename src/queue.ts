@@ -44,6 +44,8 @@ const MAX_RETRY_COUNT = 4;
 
 /** Real platform clamps retryAfter to at most 900s (15 min). */
 const MAX_RETRY_AFTER = 900;
+/** Consumer runtime budget without `timeoutSeconds` (limits-invocation: async events default 55s). */
+const DEFAULT_CONSUMER_BUDGET_SECONDS = 55;
 const MIN_RETRY_AFTER = 1;
 
 /**
@@ -69,6 +71,12 @@ export interface QueueConfig {
    * - 'concurrent': process events concurrently, respecting concurrency keys
    */
   mode?: 'sequential' | 'concurrent';
+  /**
+   * Builds the `context` argument for each consumer delivery. The simulator
+   * supplies Forge's documented Context for a consumer invocation (no user);
+   * a bare queue hands over an empty object.
+   */
+  consumerContext?: () => Record<string, unknown>;
 }
 
 /**
@@ -111,6 +119,8 @@ class ConcurrencySemaphore {
 
 export class SimulatedQueue {
   private consumers = new Map<string, FunctionHandler>();
+  /** Per-queue runtime budget in seconds (the consumer function's `timeoutSeconds`, default 55). */
+  private consumerBudgets = new Map<string, number>();
   private jobs = new Map<string, QueueJob>();
   private eventLog: Array<{ queueKey: string; event: QueueEventInternal; jobId: string }> = [];
   private semaphore = new ConcurrencySemaphore();
@@ -129,8 +139,9 @@ export class SimulatedQueue {
    * Register a consumer function for a queue key.
    * In real Forge, this is defined via manifest consumer module.
    */
-  registerConsumer(queueKey: string, handler: FunctionHandler): void {
+  registerConsumer(queueKey: string, handler: FunctionHandler, options: { timeoutSeconds?: number } = {}): void {
     this.consumers.set(queueKey, handler);
+    this.consumerBudgets.set(queueKey, options.timeoutSeconds ?? DEFAULT_CONSUMER_BUDGET_SECONDS);
   }
 
   /**
@@ -145,7 +156,12 @@ export class SimulatedQueue {
    */
   async push(
     queueKey: string,
-    events: QueueEvent | QueueEvent[]
+    events: QueueEvent | QueueEvent[],
+    // Real @forge/events mints the jobId CLIENT-side and sends it in the push
+    // request (events/out/queue.js:22), then uses it for getStats/cancel — so
+    // the __forge_fetch__ seam must honor the caller's id or every later
+    // stats/cancel call 404s. The shim path keeps letting the sim mint one.
+    options?: { jobId?: string }
   ): Promise<QueuePushResult> {
     const eventList = Array.isArray(events) ? events : [events];
 
@@ -170,7 +186,7 @@ export class SimulatedQueue {
       );
     }
 
-    const jobId = randomUUID();
+    const jobId = options?.jobId ?? randomUUID();
     const internalEvents: QueueEventInternal[] = eventList.map((e) => ({
       body: e.body,
       delayInSeconds: e.delayInSeconds ?? 0,
@@ -276,12 +292,13 @@ export class SimulatedQueue {
               eventId: event.eventId,
               ...(retryContext !== undefined ? { retryContext } : {}),
             },
-            { installContext: 'ari:cloud:jira::site/sim-site' }
+            this.config.consumerContext?.() ?? {}
           );
         } finally {
-          // Check consumer invocation time (55s default, up to 900s)
+          // Consumer runtime budget: 55s unless the function declares
+          // timeoutSeconds (up to 900s), per the async events reference.
           const elapsedSeconds = (Date.now() - consumerStartMs) / 1000;
-          const limitSeconds = 55; // Could be extended via timeoutSeconds on the function
+          const limitSeconds = this.consumerBudgets.get(job.queueKey) ?? DEFAULT_CONSUMER_BUDGET_SECONDS;
           if (elapsedSeconds > limitSeconds) {
             console.error(
               `[forge-sim] ⏱️ TIMEOUT: Consumer for queue "${job.queueKey}" took ${elapsedSeconds.toFixed(1)}s — ` +

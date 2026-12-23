@@ -1,3 +1,4 @@
+/** @vitest-environment jsdom */
 /**
  * Background script support tests.
  *
@@ -5,7 +6,7 @@
  * iframe injection, and cross-module event relay.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import {
   parseManifestContent,
   BACKGROUND_SCRIPT_TYPES,
@@ -474,74 +475,100 @@ describe('background script iframe injection', () => {
 
 // ── Cross-Module Events ───────────────────────────────────────────────
 
-describe('cross-module events (bridge shim)', () => {
-  // These tests verify the renderer bridge shim's event relay behavior.
-  // Events relay via postMessage between iframes (parent page brokers).
-  // Here we test the bridge shim's local dispatch + postMessage send behavior.
-
-  it('should export events with emit/on/emitPublic/onPublic', async () => {
-    const { events } = await import('../../renderer/src/bridge/forge-bridge-shim.js');
-    expect(typeof events.emit).toBe('function');
-    expect(typeof events.on).toBe('function');
-    expect(typeof events.emitPublic).toBe('function');
-    expect(typeof events.onPublic).toBe('function');
+describe('cross-module events (host, driven with real @forge/bridge frames)', () => {
+  // App code imports the real @forge/bridge; events.emit/on reach the host
+  // as callBridge('emit' | 'on', ...) frames (out/events/events.js). The
+  // browser host dispatches locally and relays via postMessage so the
+  // parent page can broker between iframes.
+  let callBridge: (cmd: string, data?: any) => Promise<any>;
+  beforeEach(async () => {
+    const { installBrowserBridge } = await import('./helpers/browser-bridge-harness.js');
+    callBridge = installBrowserBridge().callBridge;
   });
 
-  it('should dispatch events locally via emit/on', async () => {
-    const { events } = await import('../../renderer/src/bridge/forge-bridge-shim.js');
+  it('dispatches events locally via emit/on', async () => {
     const received: any[] = [];
-    await events.on('test-event', (payload: any) => received.push(payload));
-    await events.emit('test-event', { data: 'hello' });
+    await callBridge('on', { event: 'test-event', callback: (p: any) => received.push(p) });
+    await callBridge('emit', { event: 'test-event', payload: { data: 'hello' } });
     expect(received).toEqual([{ data: 'hello' }]);
   });
 
-  it('should dispatch public events locally via emitPublic/onPublic', async () => {
-    const { events } = await import('../../renderer/src/bridge/forge-bridge-shim.js');
+  it('dispatches public events locally via emitPublic/onPublic', async () => {
     const received: any[] = [];
-    await events.onPublic('pub-test', (payload: any) => received.push(payload));
-    await events.emitPublic('pub-test', { data: 'public' });
+    await callBridge('onPublic', { event: 'pub-test', callback: (p: any) => received.push(p) });
+    await callBridge('emitPublic', { event: 'pub-test', payload: { data: 'public' } });
     expect(received).toEqual([{ data: 'public' }]);
   });
 
-  it('should support unsubscribe', async () => {
-    const { events } = await import('../../renderer/src/bridge/forge-bridge-shim.js');
+  it('supports unsubscribe', async () => {
     const received: any[] = [];
-    const sub = await events.on('unsub-test', (payload: any) => received.push(payload));
-    await events.emit('unsub-test', 'first');
+    const sub = await callBridge('on', { event: 'unsub', callback: (p: any) => received.push(p) });
     sub.unsubscribe();
-    await events.emit('unsub-test', 'second');
-    expect(received).toEqual(['first']);
+    await callBridge('emit', { event: 'unsub', payload: 1 });
+    expect(received).toEqual([]);
   });
 });
 
-// ── Inline Bridge Events (Custom UI) ──────────────────────────────────
+// ── Bridge events (Custom UI) ─────────────────────────────────────────
+//
+// These used to assert that the generated inline script CONTAINED certain
+// case labels. The browser host is ordinary TypeScript now, so they assert
+// behaviour instead: run the real host in jsdom and check the wire effects
+// a cross-module event actually produces.
 
-describe('inline bridge events', () => {
-  it('should include event handling cases in bridge inline script', async () => {
-    const { generateBridgeInlineScript } = await import('../dev-command.js');
-    const script = generateBridgeInlineScript(5174);
+describe('bridge events reach listeners and the cross-frame relay', () => {
+  it('emit dispatches to same-frame listeners AND posts forgeEvent to the parent', async () => {
+    const { installBrowserBridge } = await import('./helpers/browser-bridge-harness.js');
+    const { callBridge } = installBrowserBridge();
 
-    // Should handle callBridge('emit', ...) for Custom UI apps
-    expect(script).toContain("case 'emit':");
-    expect(script).toContain("case 'on':");
-    expect(script).toContain("case 'emitPublic':");
-    expect(script).toContain("case 'onPublic':");
+    const posted: any[] = [];
+    const realPost = window.parent.postMessage.bind(window.parent);
+    (window.parent as any).postMessage = (msg: any, origin: string) => { posted.push(msg); };
+    try {
+      const seen: any[] = [];
+      await callBridge('on', { event: 'thing', callback: (p: any) => seen.push(p) });
+      await callBridge('emit', { event: 'thing', payload: { n: 1 } });
 
-    // Should send forgeEvent via postMessage for cross-module relay
-    expect(script).toContain("type: 'forgeEvent'");
-    expect(script).toContain("postMessage");
-
-    // Should listen for incoming forgeEvent postMessages
-    expect(script).toContain("e.data.type === 'forgeEvent'");
+      expect(seen).toEqual([{ n: 1 }]);
+      expect(posted).toEqual([{ type: 'forgeEvent', eventName: 'thing', payload: { n: 1 }, isPublic: false }]);
+    } finally {
+      (window.parent as any).postMessage = realPost;
+    }
   });
 
-  it('should include background script iframe injector in inline script', async () => {
-    const { generateBridgeInlineScript } = await import('../dev-command.js');
-    const script = generateBridgeInlineScript(5174);
+  it('public and private channels are separate, and unsubscribe stops delivery', async () => {
+    const { installBrowserBridge } = await import('./helpers/browser-bridge-harness.js');
+    const { callBridge } = installBrowserBridge();
 
-    // The iframe injector is separate from the bridge script
-    // It's added to the HTML template, not the bridge script itself
-    // So we verify the bridge handles events, not iframe injection
-    expect(script).toContain('eventListeners');
+    const priv: any[] = [];
+    const pub: any[] = [];
+    const sub = await callBridge('on', { event: 'e', callback: (p: any) => priv.push(p) });
+    await callBridge('onPublic', { event: 'e', callback: (p: any) => pub.push(p) });
+
+    await callBridge('emitPublic', { event: 'e', payload: 'public-only' });
+    expect(priv).toEqual([]);
+    expect(pub).toEqual(['public-only']);
+
+    sub.unsubscribe();
+    await callBridge('emit', { event: 'e', payload: 'after-unsub' });
+    expect(priv).toEqual([]);
+  });
+
+  it('an inbound forgeEvent from another frame reaches subscribers', async () => {
+    const { installBrowserBridge } = await import('./helpers/browser-bridge-harness.js');
+    const { callBridge } = installBrowserBridge();
+
+    const seen: any[] = [];
+    await callBridge('on', { event: 'relayed', callback: (p: any) => seen.push(p) });
+
+    // A sibling frame's emit arrives via the parent broker. `source` must not
+    // be this window, or it would double-dispatch our own emit.
+    const ev = new MessageEvent('message', {
+      data: { type: 'forgeEvent', eventName: 'relayed', payload: 'from-sibling', isPublic: false },
+      source: { } as any,
+    });
+    window.dispatchEvent(ev);
+
+    expect(seen).toEqual(['from-sibling']);
   });
 });

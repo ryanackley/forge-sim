@@ -1,20 +1,19 @@
 # Testing Forge Apps with forge-sim
 
-forge-sim lets you write fast, deterministic tests for your Forge app (resolvers, triggers, queues, KVS, SQL, and product APIs) without a cloud deploy or an Atlassian site.
+With forge-sim, a test deploys your Forge app into a simulated Forge runtime, calls its resolvers and triggers, renders its UI Kit modules and checks what it stored, with no cloud deploy and no Atlassian site.
 
 For the complete `sim.*` surface this guide draws on, see the [programmatic API reference](../reference/api.md).
 
 ## Table of Contents
 
-- [Bundler Configuration](#bundler-configuration)
-  - [Vitest](#vitest)
-  - [Webpack / Jest](#webpack--jest)
-  - [Plain Node (no bundler)](#plain-node-no-bundler)
-  - [Why is this needed?](#why-is-this-needed)
 - [Getting Started](#getting-started)
+  - [Prerequisites](#prerequisites)
   - [Install](#install)
   - [Your First Test](#your-first-test)
-  - [Anatomy of a Manifest](#anatomy-of-a-manifest)
+- [Test Runner Configuration](#test-runner-configuration)
+  - [Vitest](#vitest)
+  - [Jest](#jest)
+  - [Plain Node](#plain-node)
 - [Core Concepts](#core-concepts)
   - [createSimulator()](#createsimulator)
   - [getSimulator()](#getsimulator)
@@ -24,133 +23,46 @@ For the complete `sim.*` surface this guide draws on, see the [programmatic API 
   - [Resolver Tests](#resolver-tests)
   - [SQL Tests](#sql-tests)
   - [KVS Tests](#kvs-tests)
+  - [Custom Entity Tests](#custom-entity-tests)
   - [Trigger Tests](#trigger-tests)
+  - [Web Trigger Tests](#web-trigger-tests)
   - [Queue / Consumer Tests](#queue--consumer-tests)
   - [Product API Mocking](#product-api-mocking)
+  - [UI Kit Rendering](#ui-kit-rendering)
   - [Mocking @forge/llm](#mocking-forgellm)
-  - [UIKit 2 Rendering](#uikit-2-rendering)
+  - [Manual Packaging (prebuilt apps)](#manual-packaging-prebuilt-apps)
   - [View Events: submit, close, refresh](#view-events-submit-close-refresh)
 - [Tips](#tips)
 - [Debugging Tests](#debugging-tests)
 - [Common Gotchas](#common-gotchas)
-
----
-
-## Bundler Configuration
-
-**Read this first because your tests won't work without it.**
-
-Forge apps import packages like `@forge/api`, `@forge/resolver`, `@forge/kvs`, etc. In production, these are provided by the Forge runtime. In tests, forge-sim provides shim modules that redirect those imports to the simulator. Your test runner needs to know about these shims.
-
-### Vitest
-
-```ts
-// vitest.config.ts
-import { defineConfig } from 'vitest/config';
-
-// Aliases use forge-sim's "./shims/*" subpath exports; no path math needed.
-// Works on every Node version that supports exports maps (>=14.13).
-export default defineConfig({
-  resolve: {
-    alias: {
-      '@forge/resolver':           'forge-sim/shims/forge-resolver',
-      '@forge/api':                'forge-sim/shims/forge-api',
-      '@forge/kvs':                'forge-sim/shims/forge-kvs',
-      '@forge/events':             'forge-sim/shims/forge-events',
-      '@forge/llm':                'forge-sim/shims/forge-llm',
-      // Subpath first: Vite and Webpack match alias keys as prefixes, so a bare
-      // '@forge/react' listed above this line would rewrite
-      // '@forge/react/router' into 'forge-sim/shims/forge-react/router'.
-      '@forge/react/router':       'forge-sim/shims/forge-react-router',
-      '@forge/react':              'forge-sim/shims/forge-react',
-      '@forge/bridge/realtime':       'forge-sim/shims/forge-bridge-realtime',
-      '@forge/bridge':             'forge-sim/shims/forge-bridge',
-      '@forge/jira-bridge':        'forge-sim/shims/forge-jira-bridge',
-      '@forge/confluence-bridge':  'forge-sim/shims/forge-confluence-bridge',
-      '@forge/dashboards-bridge':  'forge-sim/shims/forge-dashboards-bridge',
-      '@forge/realtime':           'forge-sim/shims/forge-realtime',
-      '@forge/object-store':       'forge-sim/shims/forge-object-store',
-    },
-  },
-  test: {
-    testTimeout: 30_000,
-    hookTimeout: 60_000,
-  },
-});
-```
-
-> **Note:** You only need aliases for the `@forge/*` packages your app actually imports. The full list is shown above for reference.
-
-### Webpack / Jest
-
-```js
-// jest.config.js (or webpack.config.js resolve.alias)
-// Aliases use forge-sim's "./shims/*" subpath exports; no path math needed.
-module.exports = {
-  // Jest
-  moduleNameMapper: {
-    '^@forge/resolver$':          'forge-sim/shims/forge-resolver',
-    '^@forge/api$':               'forge-sim/shims/forge-api',
-    '^@forge/kvs$':               'forge-sim/shims/forge-kvs',
-    '^@forge/events$':            'forge-sim/shims/forge-events',
-    '^@forge/llm$':               'forge-sim/shims/forge-llm',
-    '^@forge/react/router$':      'forge-sim/shims/forge-react-router',
-    '^@forge/react$':             'forge-sim/shims/forge-react',
-    '^@forge/bridge/realtime$':      'forge-sim/shims/forge-bridge-realtime',
-    '^@forge/bridge$':            'forge-sim/shims/forge-bridge',
-    '^@forge/jira-bridge$':       'forge-sim/shims/forge-jira-bridge',
-    '^@forge/confluence-bridge$': 'forge-sim/shims/forge-confluence-bridge',
-    '^@forge/dashboards-bridge$': 'forge-sim/shims/forge-dashboards-bridge',
-    '^@forge/realtime$':          'forge-sim/shims/forge-realtime',
-    '^@forge/object-store$':      'forge-sim/shims/forge-object-store',
-  },
-
-  // Webpack (resolve.alias section)
-  // resolve: {
-  //   alias: {
-  //     '@forge/resolver': 'forge-sim/shims/forge-resolver',
-  //     '@forge/api':      'forge-sim/shims/forge-api',
-  //     // ... same pattern
-  //   },
-  // },
-};
-```
-
-> **⚠️ forge-sim is ESM-only.** `require('forge-sim')` throws
-> `ERR_PACKAGE_PATH_NOT_EXPORTED`; there is no CommonJS build. Use
-> `import` (or dynamic `import()` from CJS code). For Jest specifically,
-> run in ESM mode (`"type": "module"` in package.json, or
-> `extensionsToTreatAsEsm` + `node --experimental-vm-modules`); a default
-> CJS Jest config will fail to load forge-sim regardless of the mapper
-> entries above. Vitest is ESM-native and needs nothing extra.
-
-### Plain Node (no bundler)
-
-If you're running tests with plain Node (no Vitest, no Jest, no bundler), `sim.deploy()` automatically registers loader hooks via `module.register()`. No configuration needed:
-
-```bash
-node my-test-script.js   # deploy() registers the shims automatically
-```
-
-### Why is this needed?
-
-forge-sim uses [Node.js module loader hooks](https://nodejs.org/api/module.html#customization-hooks) to intercept `@forge/*` imports and redirect them to simulator shims. This works in plain Node.
-
-However, **bundler-based test runners** (Vitest, Jest, webpack) use their own module resolution pipelines and bypass Node's loader hooks entirely. The alias/mapper config tells the bundler where to find the shim modules.
-
-> **`@forge/sql` note:** There is no shim for `@forge/sql`. The real `@forge/sql` package communicates with the simulator through a runtime hook (`global.__forge_fetch__`), which forge-sim installs automatically when you call `createSimulator()`. No alias needed for SQL.
+  - [Follow render() with waitForContent() when you load data in useEffect()](#follow-render-with-waitforcontent-when-you-load-data-in-useeffect)
+  - [Scheduled triggers fire during deploy()](#scheduled-triggers-fire-during-deploy)
+  - [The first @forge/sql call boots MySQL](#the-first-forgesql-call-boots-mysql)
+  - [sim.reset() wipes mocks too](#simreset-wipes-mocks-too)
+  - [Comparing ForgeDoc trees with functions](#comparing-forgedoc-trees-with-functions)
+- [Upgrading from 0.x](#upgrading-from-0x)
 
 ---
 
 ## Getting Started
 
+### Prerequisites
+
+- Node 22.18 or later.
+- Your app's own dependencies, installed with `npm install` in the app directory. That includes every `@forge/*` package the app imports, `@forge/resolver` among them. Each deploy bundles the app from its own `node_modules`, as `forge deploy` does. A package the backend imports but has not installed fails the deploy with `Could not resolve "<package>": the app must declare and install it (npm install)`. A UI Kit frontend is bundled when it is first rendered, not at deploy, so a missing package or a syntax error in a frontend file fails `sim.ui.render()` and leaves the deploy clean. Render each UI module in at least one test.
+- forge-sim as a dev dependency of the app. The next step installs it.
+
 ### Install
+
+In your app directory, add forge-sim and Vitest, which the examples in this guide use:
 
 ```bash
 npm install --save-dev forge-sim vitest
 ```
 
 ### Your First Test
+
+Save this as `test/quickstart.test.ts` in your app. It assumes a resolver named `createItem` that returns `{ success: true }`. Use one of yours.
 
 ```ts run=fixtures/docs-sample-app/test/quickstart.test.ts#first-test
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -176,27 +88,116 @@ describe('My Forge App', () => {
 });
 ```
 
-`deploy()` reads your `manifest.yml`, imports your handlers, runs any scheduled triggers (like migrations), and wires everything up.
+The file sits one directory below the app root, so `resolve(import.meta.dirname, '..')` is the app root. `sim.deploy()` also takes a relative path, such as `'./my-app'` in later examples, and resolves it against the directory you start the test runner in.
 
-### Anatomy of a Manifest
+Run it with `npx vitest run`.
 
-forge-sim reads your standard, unmodified `manifest.yml`. The format is Atlassian's, and the authoritative documentation is the [Forge manifest reference](https://developer.atlassian.com/platform/forge/manifest-reference/). If you're new to Forge manifests, start there.
+Next, add a test to the same `describe` block that mocks a Jira call and renders a UI Kit module. It assumes an issue panel with the key `issue-panel`. The panel calls a resolver from a `useEffect`, the resolver fetches the issue from Jira, and the panel shows the issue's summary.
 
-What *is* forge-sim's job is how each module type maps to the sim API that exercises it:
+```ts
+it('shows the issue summary', async () => {
+  sim.mockProductRoutes('jira', {
+    'GET /rest/api/3/issue/PROJ-1': {
+      key: 'PROJ-1',
+      fields: { summary: 'Fix the login page' },
+    },
+  });
 
-| Manifest module | Exercise with | Guide section |
-|-----------------|---------------|---------------|
-| UI modules (`jira:issuePanel`, macros, …) | `sim.ui.render('<key>')` / `sim.invoke('<resolver fn>', …)` | [UIKit 2 Rendering](#uikit-2-rendering) |
-| `trigger` | `sim.fireTrigger('avi:jira:created:issue', payload)` | [Trigger Tests](#trigger-tests) |
-| `scheduledTrigger` | `sim.fireScheduledTrigger('<key>')` (every scheduled trigger also fires once at `deploy()` — opt out with `fireScheduledTriggers: false`) | [Trigger Tests](#trigger-tests) |
-| `consumer` | `sim.queue.push('<queue>', { body })` or `Queue.push()` in app code | [Queue / Consumer Tests](#queue--consumer-tests) |
-| `webtrigger` | `sim.fireWebTrigger('<key>', request)` | [Trigger Tests](#trigger-tests) |
+  await sim.ui.render('issue-panel', { issueKey: 'PROJ-1' });
+  const doc = await sim.ui.waitForContent('issue-panel', 'Fix the login page');
+  expect(sim.ui.getTextContent(doc)).toContain('Fix the login page');
+});
+```
 
-A few sim-specific notes:
+`issueKey` gives the panel an issue context. forge-sim fetches that issue through the same Jira mock, so the one route answers both the context lookup and the resolver.
 
-- `app.id` can be any string locally — no registration needed.
-- `permissions` are parsed but not enforced (no permission failures locally); keep them accurate so the app deploys cleanly to real Forge.
-- `resources` pointing at JSX/TSX are compiled on the fly.
+`sim.ui.render()` resolves with the first render. A component that loads its data in a `useEffect` is still showing its loading state at that point. Follow every such render with `sim.ui.waitForContent(moduleKey, text)` and assert on the doc it returns. It waits up to 5 seconds until the rendered text includes `text` and the UI has stopped re-rendering, with no resolver calls in flight. If there is no text to wait for, use `await sim.ui.settle(moduleKey)`.
+
+---
+
+## Test Runner Configuration
+
+Tests that drive the app through `sim.*`, including `sim.ui.render()`, need no setup file. forge-sim bundles your app and loads it after the simulator exists.
+
+You need `forge-sim/setup` only when a test file itself imports `@forge/bridge`, `@forge/react` or a product bridge package such as `@forge/jira-bridge`, directly or through frontend source it imports. These packages look for the Forge bridge as soon as they load. Without the setup file, the test file fails as it loads, and `@forge/bridge` and `@forge/react` report "Unable to establish a connection with the Custom UI bridge". Add `forge-sim/setup` to the runner's setup files, as the sections below show, and forge-sim installs its headless bridge before any test file runs.
+
+The setup file does not cover `@forge/llm`. A test file that imports `@forge/llm` itself must create the simulator first and then load the package with `await import('@forge/llm')`.
+
+### Vitest
+
+Vitest runs forge-sim tests with no configuration. Raise its timeouts if your app uses Forge SQL or is slow to deploy. Vitest's defaults are 5 seconds per test and 10 seconds per hook, and [MySQL can take longer than that to start](#sql-tests).
+
+```ts
+// vitest.config.ts
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    testTimeout: 30_000,
+    hookTimeout: 60_000,
+  },
+});
+```
+
+If a test file imports `@forge/bridge`, `@forge/react` or a product bridge package, add `setupFiles: ['forge-sim/setup']` to the `test` block.
+
+### Jest
+
+forge-sim is published as ES modules, so Jest has to run in ESM mode. Start it with Node's `--experimental-vm-modules` flag, as Jest's [ECMAScript Modules guide](https://jestjs.io/docs/ecmascript-modules) describes. In `package.json`:
+
+```json
+{
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
+  }
+}
+```
+
+```js
+// jest.config.js
+export default {
+  setupFiles: ['forge-sim/setup'], // only if a test file loads @forge/bridge, @forge/react or a product bridge package
+  testTimeout: 60_000,
+};
+```
+
+Keep the `testTimeout` line. It covers hooks as well as tests, and Jest's default of 5 seconds is shorter than a MySQL start.
+
+Use Jest's default `node` test environment. In a project whose default is `jsdom`, put `/** @jest-environment node */` at the top of each forge-sim test file.
+
+The examples in this guide are written for Vitest. Under Jest they need these changes:
+
+- Import `describe`, `it`, `expect`, `beforeAll` and `afterAll` from `@jest/globals`.
+- On Jest 29, replace `import.meta.dirname` with `dirname(fileURLToPath(import.meta.url))`.
+- Call `await sim.stop()` in `afterAll`. With Forge SQL started, Jest does not exit without it.
+- A test file that imports `@forge/bridge`, `@forge/react` or a product bridge package needs the `setupFiles` line. Importing `forge-sim` or `forge-sim/setup` first in the test file is not enough under Jest, which runs a file's CommonJS dependencies before its ES module imports.
+
+TypeScript tests need a transform and `extensionsToTreatAsEsm`. With ts-jest:
+
+```js
+// jest.config.js
+export default {
+  extensionsToTreatAsEsm: ['.ts', '.tsx'],
+  transform: { '^.+\\.tsx?$': ['ts-jest', { useESM: true }] },
+  setupFiles: ['forge-sim/setup'],
+  testTimeout: 60_000,
+};
+```
+
+The same applies to babel-jest with `@babel/preset-typescript`, and to `@swc/jest`. Keep `extensionsToTreatAsEsm` and put that transform's own entry under `transform`.
+
+A CommonJS project, one without `"type": "module"`, can keep its CommonJS tests. Start Jest with the same flag and load forge-sim inside `beforeAll` with `const { createSimulator } = await import('forge-sim')`. `require('forge-sim')` fails, and Jest reports it as "Cannot find module 'forge-sim'". A transform that rewrites `import()` to `require()` fails the same way. With `@swc/jest`, set `module: { type: 'commonjs', ignoreDynamic: true }`. With ts-jest, set `module: 'node16'`, `moduleResolution: 'node16'` and `isolatedModules: true` in its `tsconfig` option.
+
+### Plain Node
+
+A test script run with plain Node, without a test runner, needs no configuration. If the script imports `@forge/bridge`, `@forge/react` or a product bridge package, import `forge-sim/setup` or `forge-sim` before them.
+
+```bash
+node my-test-script.js
+```
+
+forge-sim is published as ES modules only. In a CommonJS script, `require('forge-sim')` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`, so load it with `await import('forge-sim')`.
 
 ---
 
@@ -204,12 +205,12 @@ A few sim-specific notes:
 
 ### createSimulator()
 
-Creates a fresh simulator instance. Call once per test suite (or per test if you need isolation).
+Creates a fresh simulator instance. Call it once per test suite, or once per test if you need isolation. Stop each simulator with `await sim.stop()` before you create the next.
 
 ```ts
 import { createSimulator } from 'forge-sim';
 
-// Defaults — clean slate
+// Defaults: empty storage, no mocks
 const sim = createSimulator();
 
 // With pre-seeded storage
@@ -230,7 +231,7 @@ const sim = createSimulator({
 
 ### getSimulator()
 
-Retrieves the active simulator instance from anywhere. Useful in shared test utilities:
+Returns the active simulator instance from anywhere, which is useful in shared test helpers:
 
 ```ts
 import { getSimulator } from 'forge-sim';
@@ -244,40 +245,50 @@ function seedTestData() {
 
 ### sim.deploy()
 
-Loads your manifest, imports handler modules, fires scheduled triggers, and returns a summary:
+Reads your `manifest.yml`, loads your handlers, runs each scheduled trigger once and returns a summary. A migration that runs from a scheduled trigger has therefore run before your first test.
+
+Each handler file is bundled on its own, as `forge deploy` does. Functions exported from the same file share that file's module-level state, and functions in different files share none.
 
 ```ts
 const result = await sim.deploy('./my-forge-app');
 
 result.loadedFunctions;  // ['myResolver', 'migrationFn', 'onIssueFn']
 result.loadedResources;  // ['main', 'admin-page']
-result.errors;           // [{ functionKey, error }]; empty if all good
+result.errors;           // [{ functionKey, error }], filled only with { throwOnError: false }
 ```
 
-**If your app uses Forge SQL**, start the embedded MySQL before deploying (migrations often run on deploy):
+If the deploy finds errors, such as a handler that fails to load, a manifest Forge would reject or a scheduled trigger that throws, `deploy()` throws a `DeployError`. Its message lists the errors, and its `.result` holds the summary. Pass `{ throwOnError: false }` to get the summary back with `errors` filled in instead.
 
-```ts
-await sim.sql.start();
-await sim.deploy('./my-app');
-```
+A deploy writes its build output to `.forge-sim/` in your app directory. Add `.forge-sim/` to your `.gitignore`. [The `.forge-sim/` directory](../local-development/README.md#the-forge-sim-directory) lists what goes there.
 
-> **CI note:** the first `sim.sql.start()` on a machine downloads the MySQL
-> binary (a few hundred MB, cached in the OS temp dir under `mysqlmsn/binaries`): the
-> one place a network connection is needed. Subsequent runs use the cache; on
-> ephemeral CI runners, cache that directory to avoid re-downloading. Everything
-> else runs fully offline. All simulator servers (MySQL included) bind to
-> loopback only and never accept remote connections.
+If your app uses Forge SQL, start MySQL before you deploy, as [SQL Tests](#sql-tests) shows.
+
+A few `manifest.yml` fields behave differently locally:
+
+- `app.id` does not need to be registered, but it must have the form of an app ARI, such as `ari:cloud:ecosystem::app/my-app`. Any id after `ari:cloud:ecosystem::app/` works, and a value without that prefix fails the deploy.
+- `app.runtime.name` sets the Node version your app runs on in Forge. In a test, the app runs on the Node that runs your tests, and the deploy prints a `Runtime mismatch` warning when the major versions differ.
+- `permissions` are not enforced on requests. A missing scope does not fail a product API call, and a missing `permissions.external` entry does not block `fetch()`. Keep them accurate for real Forge. Two things do read them. Impersonating another user with `asUser(accountId)` needs a scope declared with `allowImpersonation: true`, and `context.permissions` reports the scopes and external lists you declared.
 
 ### sim.invoke()
 
-Calls a resolver function, the same way the Forge UI bridge does:
+Calls a function by key. A resolver is called the way the Forge UI bridge calls it:
 
 ```ts
 const result = await sim.invoke('getItems', { page: 1 });
 // result is whatever your resolver returns
 ```
 
-The first argument is the function key defined in your Forge resolver (via `resolver.define('getItems', ...)`), not the manifest function key.
+For a resolver, the first argument is the name passed to `resolver.define()`, such as `'getItems'` in `resolver.define('getItems', ...)`. For any other function it is the manifest function key.
+
+Until the test renders a module, a direct invoke has no module context. The resolver's `req.context.extension` is unset, so a resolver that reads the issue or page it runs on finds nothing there. After a `sim.ui.render()`, a direct invoke gets the extension of the module rendered last, and keeps it until `sim.ui.reset()` or `sim.reset()`. To give the resolver the same values whatever ran before it, pass them as `extension` in the third argument:
+
+```ts
+const summary = await sim.invoke('getIssueSummary', {}, {
+  extension: { issue: { key: 'PROJ-1' } },
+});
+```
+
+The third argument also takes `moduleKey`, for a key that more than one resolver function defines, and `context`, which overrides fields such as `accountId` for one call. [Resolvers & Invocation](../reference/api.md#resolvers--invocation) in the programmatic API reference describes all three.
 
 ---
 
@@ -308,7 +319,11 @@ it('returns error for missing item', async () => {
 
 ### SQL Tests
 
-If your app uses `@forge/sql`, start the embedded database first:
+If your app uses `@forge/sql`, forge-sim runs an embedded MySQL server for it. The server starts on the app's first query, including a query from a migration trigger that runs during deploy. Starting it takes several seconds, sometimes longer than Vitest's 10-second default hook timeout.
+
+The first time MySQL starts on a machine, forge-sim also downloads a MySQL 8.4 binary of a few hundred MB, unless MySQL 8.4 is already installed. It caches the binary in the OS temp directory under `mysqlmsn/binaries`, and later runs use the cache. On CI runners that start from a clean machine, cache that directory to avoid downloading it on every run.
+
+The startup wait lands inside whichever trigger, resolver or render queries first. It can push a `waitForContent()` past its 5-second limit, or make forge-sim log a time-limit error for that function. Start MySQL in `beforeAll`, before you deploy, to keep the wait out of your tests, and raise the runner's timeouts as [Test Runner Configuration](#test-runner-configuration) shows:
 
 ```ts
 let sim: ForgeSimulator;
@@ -316,7 +331,7 @@ let sim: ForgeSimulator;
 beforeAll(async () => {
   sim = createSimulator();
   await sim.sql.start();           // Starts embedded MySQL
-  await sim.deploy('./my-app');    // Runs migrations if your app has them
+  await sim.deploy('./my-app');    // Runs migrations if a scheduled trigger runs them
 });
 
 afterAll(async () => {
@@ -341,9 +356,13 @@ it('schema has the right tables', async () => {
 });
 ```
 
+Call `sim.sql.start()` only if your app uses `@forge/sql`. Otherwise it starts MySQL for nothing, and your tests take longer to start.
+
+The `migrationRunner` from `@forge/sql` is one instance per handler file, because [each handler file is bundled on its own](#simdeploy). Enqueue your migrations in the same file as the function that runs them.
+
 ### KVS Tests
 
-Read and write KVS directly for setup/assertions:
+Read and write KVS directly to set up data and to assert on it:
 
 ```ts
 it('stores user preferences', async () => {
@@ -369,6 +388,23 @@ it('uses pre-seeded config', async () => {
 });
 ```
 
+### Custom Entity Tests
+
+Seed and read [Custom Entities](https://developer.atlassian.com/platform/forge/runtime-reference/custom-entities/) with `sim.kvs.entity(name)`. A deploy registers the entities your manifest declares under `app.storage.entities`, and the test's calls are checked against that schema the same way your app's are. This test assumes a `task` entity with a `by-project` index that has `projectId` as its partition and `priority` as its range, and a resolver `listTasks` that queries that index. The index returns the tasks in `priority` order:
+
+```ts
+it('lists the tasks in a project', async () => {
+  const tasks = sim.kvs.entity('task');
+  await tasks.set('task-1', { title: 'Write tests', projectId: 'P1', priority: 1 });
+  await tasks.set('task-2', { title: 'Ship it', projectId: 'P1', priority: 2 });
+
+  const result = await sim.invoke('listTasks', { projectId: 'P1' });
+  expect(result.map((t: { title: string }) => t.title)).toEqual(['Write tests', 'Ship it']);
+});
+```
+
+To check what your app wrote, read it back with `tasks.get(key)` or `tasks.query()`. The [entity store reference](../reference/api.md#entity-store) lists the calls and the schema errors they throw.
+
 ### Trigger Tests
 
 Fire trigger events and assert on side effects:
@@ -391,6 +427,27 @@ it('handles issue created event', async () => {
 });
 ```
 
+A handler that throws, or a trigger with no registered handler, does not make `fireTrigger` reject. Its entry in the array becomes `{ error: '<message>' }`, so `toHaveLength(1)` passes even when the handler failed. To check that it succeeded, assert `expect(results[0]?.error).toBeUndefined()`.
+
+### Web Trigger Tests
+
+`sim.fireWebTrigger(key, request?)` sends a request to a web trigger in-process and resolves with the response: `statusCode`, multi-value `headers` and a string `body`. Pass the `webtrigger` module's key, such as `github-webhook`, not its function key. An object `body` is sent as a JSON string. This test assumes a handler that parses the JSON body it received and returns it as `echo`:
+
+```ts
+it('echoes the webhook payload', async () => {
+  const res = await sim.fireWebTrigger('github-webhook', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: { action: 'opened' },
+  });
+
+  expect(res.statusCode).toBe(200);
+  expect(JSON.parse(res.body).echo).toEqual({ action: 'opened' });
+});
+```
+
+A handler that throws, or returns a malformed response, becomes a 500 response, and the promise still resolves. `sim.invoke()` on a web trigger's function throws and points you to `fireWebTrigger()`.
+
 ### Queue / Consumer Tests
 
 Push to queues directly and verify consumer processing:
@@ -402,7 +459,7 @@ it('consumer processes queue jobs', async () => {
     body: { to: 'user@example.com', subject: 'Hello' },
   });
 
-  // In forge-sim, consumers fire synchronously after push
+  // push() resolves after the consumer has finished
   // Assert on whatever the consumer does (KVS write, SQL insert, etc.)
   const sent = await sim.kvs.get('email:sent:latest');
   expect(sent.to).toBe('user@example.com');
@@ -411,17 +468,15 @@ it('consumer processes queue jobs', async () => {
 
 #### Hunting race conditions: concurrent mode + KVS latency
 
-By default, consumers run **sequentially**: `push()` processes events one at a time and resolves after every consumer has finished. That is deliberate. Deterministic ordering surfaces fan-out bugs that real Forge's async queues would race-cover.
+By default, `push()` processes events one at a time and resolves after every consumer has finished, so a test gives the same result on every run. Real Forge processes queue events concurrently. A consumer that reads a value, changes it and writes it back can lose updates there, and the sequential default will not show it.
 
-Real Forge processes queue events concurrently, though, so consumer code with read-modify-write patterns can hide race conditions the sequential default never triggers. forge-sim has a two-part rig for flushing these out:
+Concurrent mode reproduces the problem. Pass `queueMode: 'concurrent'` to `createSimulator()`, or switch at runtime with `sim.queue.setMode('concurrent')`. The events in a push are then processed in parallel, and your app's KVS calls in concurrent consumers interleave. An event's `concurrency` key still limits how many events with that key run at once, across all queues, as the Forge spec describes.
 
-1. **Concurrent mode**: pass `queueMode: 'concurrent'` to `createSimulator()`, or flip it at runtime with `sim.queue.setMode('concurrent')`. Events within a push are processed in parallel. Per-event `concurrency` keys are still honored as shared semaphores across queues, matching the Forge spec.
-2. **KVS latency**: `sim.kvs.setLatency(true)` makes every KVS operation yield a macrotask before completing (pass a number for a random delay between 0 and that many milliseconds instead; `false` turns it off). Without this, in-memory KVS calls complete so fast that concurrent consumers rarely interleave. With it, read-modify-write windows actually open up.
+You can also call `sim.kvs.setLatency(true)`. It delays batch operations (`batchGet`, `batchSet`, `batchDelete`) and transactions by one macrotask, including the ones your app makes through `@forge/kvs`. It also delays the test's own `sim.kvs.get()`, `set()` and `delete()` calls. It does not delay your app's single-key `get`, `set`, `delete` or `query` calls, or its entity and secret calls. Pass a number instead of `true` for a random delay between 0 and that many milliseconds, or `false` to turn it off.
 
 ```ts
 it('counter consumer survives concurrent delivery', async () => {
   sim.queue.setMode('concurrent');
-  sim.kvs.setLatency(true); // yield between KVS ops so interleavings happen
 
   await sim.queue.push('counterQueue', [
     { body: { amount: 1 } },
@@ -435,9 +490,9 @@ it('counter consumer survives concurrent delivery', async () => {
 });
 ```
 
-Even in concurrent mode, `push()` resolves only after all events in the job settle, so the test keeps a deterministic finish line: no sleeps, no polling.
+In concurrent mode, `push()` still resolves only after every event in the job has settled, so the test can assert as soon as it returns.
 
-Recommended split: keep the sequential default for functional tests, then add one focused concurrent + latency test per consumer that mutates shared state.
+Keep the sequential default for functional tests, and add one focused concurrent test for each consumer that changes shared state.
 
 ### Product API Mocking
 
@@ -465,6 +520,8 @@ it('fetches current user from Jira', async () => {
 });
 ```
 
+A call that no mock answers gets an error response, and your app sees `res.ok === false`. A test reaches a real site only after `sim.loadAuthFromEnv()`, and from then on an unmocked call goes to the site. [Mocks and the connected site](../local-development/atlassian-apis.md#mocks-and-the-connected-site) gives the status of an unmocked call and the order in which mocks and the site answer.
+
 Update mocks mid-test to simulate changing conditions:
 
 ```ts
@@ -478,24 +535,17 @@ it('handles empty search results', async () => {
 });
 ```
 
-Calls to `mockProductRoutes()` **merge**: routes accumulate across calls as if
-they'd all been passed in one call, and re-registering the same
-`"METHOD /path"` key updates that route's response in place, so the mid-test
-update above changes only the search route and leaves `GET /rest/api/3/myself`
-intact. Matching is first-match-wins in registration order with prefix path
-matching. Wipe everything with `sim.reset()`.
+Calls to `mockProductRoutes()` merge. Routes accumulate across calls as if they had all been passed in one call, and registering the same `"METHOD /path"` key again replaces that route's response. The mid-test update above changes only the search route and leaves `GET /rest/api/3/myself` in place. A key without a method means `GET`. Paths match by prefix, and the longest matching prefix wins, whatever order the routes were registered in. `sim.reset()` clears all mocks along with the deployed app, so redeploy after it, as [the reset gotcha](#simreset-wipes-mocks-too) explains.
 
 #### Error responses with `mockResponse()`
 
-A bare object as a route value always means "200 OK with this body". To test
-failure handling (rate limits, 404s, permission errors), wrap the route value
-with `mockResponse(status, body?, headers?)`:
+A bare object as a route value always means "200 OK with this body". To test failure handling, such as rate limits, 404s or permission errors, wrap the route value with `mockResponse(status, body?, headers?)`:
 
 ```ts
 import { mockResponse } from 'forge-sim';
 
 sim.mockProductRoutes('jira', {
-  // Plain body → 200 OK (the common case, unchanged)
+  // Plain body: 200 OK
   'GET /rest/api/3/myself': { accountId: 'user-123' },
 
   // Explicit status / headers / empty body
@@ -505,9 +555,9 @@ sim.mockProductRoutes('jira', {
 });
 ```
 
-Just like real Forge, `requestJira()` does **not** throw on non-2xx; your app
-code sees `res.ok === false` and `res.status === 429`, so you're testing the
-error path your resolver actually has (or is missing):
+The MCP server's `forge_mock_routes` takes the same responses as JSON objects, as [Mock arguments](../ai/mcp.md#mock-arguments) shows.
+
+`requestJira()` does not throw on a non-2xx response. Your app code sees `res.ok === false` and `res.status === 429`, so the test runs your resolver's own error handling:
 
 ```ts
 it('surfaces the rate limit to the caller', async () => {
@@ -516,131 +566,64 @@ it('surfaces the rate limit to the caller', async () => {
 });
 ```
 
-Function route values can return a `mockResponse(...)` too, so a route can
-succeed on one call and fail on the next:
+A route value can also be a function. It receives the request path and options and decides the response for each request, so it can return a `mockResponse(...)` for one issue and a plain body for another. Route keys match as literal path prefixes. A placeholder such as `:key` is not supported.
 
 ```ts
 sim.mockProductRoutes('jira', {
-  'PUT /rest/api/3/issue/:key': (path: string) =>
+  'PUT /rest/api/3/issue/': (path: string) =>
     path.endsWith('FAIL-1') ? mockResponse(500, { error: 'oops' }) : { ok: true },
 });
 ```
 
-`mockResponse()` returns a plain tagged object, so it survives JSON
-serialization. Over the MCP boundary (where you can't import the factory),
-construct the literal shape directly:
+#### Forge Remotes
 
-```json
-{ "__forgeSimMockResponse": true, "status": 500, "body": { "error": "boom" } }
-```
-
-### Mocking @forge/llm
-
-If your app calls `@forge/llm` to talk to Claude, mock the responses with `sim.llm.mockResponse()` so tests stay offline and burn zero tokens.
+Mock a [Forge Remote](../local-development/remotes.md) with `mockProductRoutes()`, using the remote's key from the manifest in place of the product name. The mock answers `invokeRemote()` from your backend, and `invokeRemote()` and `requestRemote()` from `@forge/bridge`. This test assumes a remote with the key `billing` and a resolver `getBillingStatus` that returns the JSON from `invokeRemote('billing', { path: '/status' })`:
 
 ```ts
-import { describe, it, expect, beforeEach } from 'vitest';
-import { createSimulator, type ForgeSimulator } from 'forge-sim';
+it('reads the billing status from the remote', async () => {
+  sim.mockProductRoutes('billing', {
+    'GET /status': { plan: 'premium' },
+  });
 
-let sim: ForgeSimulator;
-
-beforeEach(async () => {
-  sim = createSimulator();
-  await sim.deploy('./my-app');
-});
-
-it('summarizes an issue', async () => {
-  // Queue an LLM response; consumed FIFO on the next chat() call
-  sim.llm.mockResponse({ content: 'A 2-sentence summary of the issue.' });
-
-  const result = await sim.invoke('summarizeIssue', { issueKey: 'PROJ-1' });
-  expect(result.summary).toBe('A 2-sentence summary of the issue.');
+  const result = await sim.invoke('getBillingStatus');
+  expect(result.plan).toBe('premium');
 });
 ```
 
-#### Queueing multiple responses
+While nothing is mocked for a remote, a test's calls to it go to the remote's `baseUrl`. [What forge-sim sends](../local-development/remotes.md#what-forge-sim-sends) describes how calls to mocked and unmocked remotes are answered.
 
-For multi-turn agent flows or repeated calls, queue several mocks at once:
+#### GraphQL
 
-```ts
-sim.llm.mockResponses(
-  { content: 'First response' },
-  { content: 'Second response' },
-  { content: 'Third response' },
-);
-```
-
-Responses are consumed FIFO: `mockResponses(a, b, c)` is equivalent to three separate `mockResponse()` calls.
-
-#### Asserting on what your code asked the LLM
-
-`sim.llm.getHistory()` returns the full `{ prompt, response }` list of calls the simulator has handled. Use it to assert on prompt content, tool calls, model choice, or that no call happened at all:
+`sim.mockGraphQL()` answers your app's `requestGraph()` and `requestTeamworkGraph()` calls by operation name, such as `GetUser` in `query GetUser { ... }`. This test assumes a resolver `getUserName` that sends that query with `api.asApp().requestGraph()` and returns `data.me.user.name`:
 
 ```ts
-it('does not call the LLM when the cache is warm', async () => {
-  // ... seed the cache ...
-  await sim.invoke('summarizeIssue', { issueKey: 'PROJ-1' });
+it('shows the current user name', async () => {
+  sim.mockGraphQL({
+    GetUser: { data: { me: { user: { name: 'Ada' } } } },
+  });
 
-  expect(sim.llm.getHistory()).toHaveLength(0);
-});
-
-it('feeds the issue title into the prompt', async () => {
-  sim.llm.mockResponse({ content: 'ok' });
-  await sim.invoke('summarizeIssue', { issueKey: 'PROJ-1' });
-
-  const calls = sim.llm.getHistory();
-  expect(calls).toHaveLength(1);
-  expect(JSON.stringify(calls[0].prompt.messages)).toContain('Fix login bug');
+  const name = await sim.invoke('getUserName');
+  expect(name).toBe('Ada');
 });
 ```
 
-#### Tool calls
+A `'*'` key answers any operation that has no mock of its own, including anonymous ones. A value can also be a function, which receives the query text and the variables and returns the response body. With no site connected, an unmocked operation gets a 501 response whose message names the mock to add.
 
-If your app uses Claude's tool-use API, mock the tool call directly:
+### UI Kit Rendering
 
-```ts
-sim.llm.mockResponse({
-  content: 'I need to look that up.',
-  tool_calls: [
-    {
-      id: 'call_1',
-      type: 'function',
-      index: 0,
-      function: { name: 'searchIssues', arguments: { query: 'auth bugs' } },
-    },
-  ],
-  finish_reason: 'tool_use',
-});
-```
+forge-sim includes a headless UI Kit renderer. Your app's JSX runs through the `@forge/react` reconciler and produces a **ForgeDoc**, a tree of the rendered UI. You can query it, simulate interactions on it and assert on it without a browser. The module's resource can point at JSX or TSX source, and forge-sim bundles it when you render. `sim.ui.render()` renders UI Kit modules only. A Custom UI module makes it throw, and you test that module with `forge-sim dev` instead.
 
-#### Resetting between tests
-
-`sim.reset()` clears queued mocks and history along with everything else. For finer control:
-
-```ts
-sim.llm.reset();  // clears mocks + history, leaves the rest of the sim alone
-```
-
-#### Real API fallthrough
-
-If no mock is queued **and** `ANTHROPIC_API_KEY` is set (via env or `forge-sim auth --llm`), the simulator forwards the call to the real Anthropic API. In CI you almost always want this to be impossible: either always queue a mock before every chat(), or unset the env var. When both are absent, `chat()` throws `LlmApiError(NO_API_KEY)` instead of silently doing nothing.
-
-### UIKit 2 Rendering
-
-forge-sim includes a headless UIKit renderer. Your app's JSX runs through the same `@forge/react` reconciler that Forge uses, producing a **ForgeDoc**, a JSON tree representing the rendered UI. You can inspect it, query it, simulate interactions, and assert on it. No browser needed.
+A headless render runs your UI code in Node. Node-only globals such as `process` and `Buffer` resolve there but fail in a Forge iframe, and forge-sim does not warn about them. Run the module in a browser with `forge-sim dev` to catch them. [Node-only globals](../local-development/manual-packaging.md#node-only-globals) has the details.
 
 #### Render and inspect
 
+`render()` takes a module key from your manifest. `issueKey` fetches that issue, from a mock or a connected site, and builds the module's context from it, such as `extension.issue` and `extension.project`. `projectKey`, `contentId` and `spaceKey` do the same for a project, Confluence content and a space. Use the `context` option only to override raw context fields such as `accountId` or `locale`. [Module contexts](../reference/module-contexts.md) lists what each module type receives.
+
 ```ts
 it('renders the issue panel', async () => {
-  // Render a UI module from your manifest (by module key).
-  // `issueKey` is a top-level option — it fetches the issue (mock or real)
-  // and hydrates the module context (extension.issue, project, …).
-  // Same for `projectKey`, `contentId`, `spaceKey`. Use the `context`
-  // option only for raw context-field overrides (accountId, locale, …).
   await sim.ui.render('issue-panel', { issueKey: 'PROJ-42' });
 
-  // Wait for async data to load (e.g., useEffect → invoke → re-render)
+  // Wait for async data to load (useEffect, then invoke, then a re-render)
   const doc = await sim.ui.waitForContent('issue-panel', 'PROJ-42');
 
   // Extract all text from the rendered tree
@@ -652,7 +635,7 @@ it('renders the issue panel', async () => {
 
 #### Query the ForgeDoc tree
 
-The ForgeDoc is a simple tree of `{ type, props, children }` nodes. Use the built-in query helpers:
+The ForgeDoc is a tree of `{ type, props, children }` nodes. Query it with these helpers:
 
 ```ts
 it('renders a button and a badge', async () => {
@@ -667,7 +650,7 @@ it('renders a button and a badge', async () => {
   const saveBtn = sim.ui.findByTypeAndText(doc, 'Button', 'Save');
   expect(saveBtn.props.appearance).toBe('primary');
 
-  // Find by type; works for any UIKit component
+  // Find by type; works for any UI Kit component
   const badges = sim.ui.findByType(doc, 'Badge');
   expect(badges[0].props.appearance).toBe('added');
 });
@@ -691,17 +674,18 @@ it('toggles theme on button click', async () => {
   expect(sim.ui.getTextContent(updated)).toContain('Theme: dark');
 });
 
-// Or use the shorthand: find + interact + get updated doc in one call
+// Or use the shorthand: find + interact in one call, then wait for the re-render
 it('shorthand: interactWith', async () => {
   await sim.ui.render('settings-page');
   await sim.ui.waitForContent('settings-page', 'Theme: light');
 
-  const { updatedDoc } = await sim.ui.interactWith('Button', {
+  await sim.ui.interactWith('Button', {
     matchText: 'Toggle',
     event: 'onClick',
   });
 
-  expect(sim.ui.getTextContent(updatedDoc!)).toContain('Theme: dark');
+  const updated = await sim.ui.waitForContent('settings-page', 'Theme: dark');
+  expect(sim.ui.getTextContent(updated)).toContain('Theme: dark');
 });
 ```
 
@@ -759,40 +743,156 @@ it('debug example', async () => {
 
 | Method | Description |
 |--------|-------------|
-| `render(moduleKey, options?)` | Render a UIKit module. Options: `{ issueKey?, projectKey?, contentId?, spaceKey?, context?, extension?, macroConfig? }` — see [module contexts](../reference/module-contexts.md) |
-| `getForgeDoc(moduleKey?)` | Get the current ForgeDoc tree. Omit key for most recent render. |
+| `render(moduleKey, options?)` | Render a UI Kit module. Options: `{ issueKey?, projectKey?, contentId?, spaceKey?, context?, extension?, macroConfig? }`. See [module contexts](../reference/module-contexts.md). |
+| `getForgeDoc(moduleKey?)` | Get the current ForgeDoc tree. Omit the key for the most recent render. |
 | `waitForRender()` | Wait for the next render from any module. |
-| `waitForContent(moduleKey, text)` | Wait until rendered text includes the given string **and** the UI settles (renders quiet + no pending invokes). The returned doc is safe to interact with immediately. |
-| `settle(moduleKey?, options?)` | Wait until the UI stops re-rendering and no resolver invokes are in flight; returns the latest doc. Use after a manual `render()` before `fillField`/`interact`. |
-| `fillField(moduleKey, name, value)` | Fire the onChange a user would: input event for Textfield/TextArea, `{ label, value }` option object for Select (arrays for `isMulti`). |
-| `submitForm(moduleKey, values?)` | Fill fields by name (optional), then fire the `<Form>` onSubmit with a synthetic event. Validation applies as in production — a blocked submit leaves errors visible in the tree. Returns the onSubmit result. |
+| `waitForContent(moduleKey, text, timeout?)` | Wait until the rendered text includes the given string and the UI has settled, with no re-renders and no invokes in flight. You can interact with the returned doc straight away. `timeout` is in milliseconds and defaults to 5000. |
+| `settle(moduleKey?, options?)` | Wait until the UI stops re-rendering and no resolver invokes are in flight, then return the latest doc. Use it after a manual `render()`, before `fillField` or `interact`. |
+| `fillField(moduleKey, name, value)` | Fire the onChange a user would: an input event for Textfield and TextArea, a `{ label, value }` option object for Select, or an array of them for `isMulti`. |
+| `submitForm(moduleKey, values?)` | Fill fields by name if you pass `values`, then fire the `<Form>` onSubmit with a synthetic event. Form validation runs, and a blocked submit leaves its errors visible in the tree. Returns the onSubmit result. |
 | `findByType(doc, type)` | Find all nodes of a component type (e.g., `'Button'`, `'Text'`). |
 | `findByTypeAndText(doc, type, text?)` | Find a node by type and optional text content. |
 | `getTextContent(doc)` | Extract all text from a ForgeDoc subtree. |
 | `interact(node, event, ...args)` | Simulate an event (e.g., `'onClick'`) on a ForgeDoc node. |
-| `interactWith(type, options?)` | Find + interact + return updated doc in one call. |
+| `interactWith(type, options?)` | Find a node by type in the most recently rendered doc of any module, fire the event, and return `{ result, updatedDoc }` once the handler's own promise resolves. Options: `matchText`, `nthMatch`, `event` (default `'onClick'`), `args`. It does not wait for the re-renders or resolver invokes the handler starts, so follow it with `waitForContent()` or `settle()`. With several modules rendered, use `findByTypeAndText` and `interact` on that module's doc. |
 | `prettyPrint(doc)` | Pretty-print the tree for debugging. |
 | `refresh(moduleKey)` | Re-render a module with its last context. |
 | `getRenderedModules()` | List all module keys that have been rendered. |
-| `reset()` | Clear the most recent render. |
-| `resetAll()` | Clear all rendered modules. |
+| `reset()` | Clear every rendered module and its context, the stored host state (custom-field values, macro configs, gadget configurations) and the onSubmit, onClose and onRefresh listeners. |
+| `resetAll()` | Everything `reset()` does, and also remove `onRender` and `onModuleRender` listeners. |
 | `onSubmit(listener)` | Listen for `view.submit()` calls. Callback: `(moduleKey, payload) => void`. |
 | `onClose(listener)` | Listen for `view.close()` calls. Callback: `(moduleKey, payload) => void`. |
 | `onRefresh(listener)` | Listen for `view.refresh()` calls. Callback: `(moduleKey, payload) => void`. |
 
+### Mocking @forge/llm
+
+If your app calls `@forge/llm` to talk to Claude, mock the responses with `sim.llm.mockResponse()` so tests stay offline and spend no tokens.
+
+```ts
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { createSimulator, type ForgeSimulator } from 'forge-sim';
+
+let sim: ForgeSimulator;
+
+beforeEach(async () => {
+  sim = createSimulator();
+  await sim.deploy('./my-app');
+});
+
+afterEach(async () => {
+  await sim.stop();
+});
+
+it('summarizes an issue', async () => {
+  // Queue an LLM response. The next chat() or stream() call consumes it.
+  sim.llm.mockResponse({ content: 'A 2-sentence summary of the issue.' });
+
+  const result = await sim.invoke('summarizeIssue', { issueKey: 'PROJ-1' });
+  expect(result.summary).toBe('A 2-sentence summary of the issue.');
+});
+```
+
+#### Queueing multiple responses
+
+For multi-turn agent flows or repeated calls, queue several mocks at once:
+
+```ts
+sim.llm.mockResponses(
+  { content: 'First response' },
+  { content: 'Second response' },
+  { content: 'Third response' },
+);
+```
+
+Responses are consumed in the order they were queued, by `chat()` and `stream()` calls alike. `mockResponses(a, b, c)` is equivalent to three separate `mockResponse()` calls. A `stream()` call receives its mocked response as a single chunk.
+
+#### Asserting on what your code asked the LLM
+
+`sim.llm.getHistory()` returns a `{ prompt, response }` entry for each call that got a response, mocked or real. Use it to assert on prompt content, tool calls, model choice, or that no call happened at all. A call that failed, for example with no mock and no key, is not recorded, so an empty history proves no call happened only if your app does not swallow LLM errors:
+
+```ts
+it('does not call the LLM when the cache is warm', async () => {
+  // ... seed the cache ...
+  await sim.invoke('summarizeIssue', { issueKey: 'PROJ-1' });
+
+  expect(sim.llm.getHistory()).toHaveLength(0);
+});
+
+it('feeds the issue title into the prompt', async () => {
+  sim.llm.mockResponse({ content: 'ok' });
+  await sim.invoke('summarizeIssue', { issueKey: 'PROJ-1' });
+
+  const calls = sim.llm.getHistory();
+  expect(calls).toHaveLength(1);
+  expect(JSON.stringify(calls[0].prompt.messages)).toContain('Fix login bug');
+});
+```
+
+#### Tool calls
+
+If your app uses Claude's tool-use API, mock the tool call directly:
+
+```ts
+sim.llm.mockResponse({
+  content: 'I need to look that up.',
+  tool_calls: [
+    {
+      id: 'call_1',
+      type: 'function',
+      index: 0,
+      function: { name: 'searchIssues', arguments: { query: 'auth bugs' } },
+    },
+  ],
+  finish_reason: 'tool_use',
+});
+```
+
+#### Resetting between tests
+
+`sim.reset()` clears queued mocks and history along with the rest of the simulator's state. To clear only the LLM mocks and history:
+
+```ts
+sim.llm.reset();  // clears mocks + history, leaves the rest of the sim alone
+```
+
+#### Real API fallthrough
+
+If no mock is queued and an Anthropic key is available, the simulator sends the call to the real Anthropic API. An `ANTHROPIC_API_KEY` in the environment always counts. A key stored with `forge-sim auth --llm` counts only after `sim.loadAuthFromEnv()`, as [Test library](../local-development/credentials.md#test-library) in the credentials guide describes. In CI, unset the variable or queue a mock before every `chat()` call. With no mock and no key, the app's `chat()` call rejects with `@forge/llm`'s `ForgeLlmAPIError`, with `code: 'NO_API_KEY'` and `status: 401`.
+
+### Manual Packaging (prebuilt apps)
+
+Apps that use [manual packaging](https://developer.atlassian.com/platform/forge/manifest-reference/packaging/) are tested the same way as source apps. Functions are packaged with `app.package.bundler: manual@2026`, and each prebuilt UI Kit resource with `bundler: manual@2026` on the resource. [Manual packaging](../local-development/manual-packaging.md) covers how forge-sim loads these apps.
+
+Run your build before the tests. If the build output is missing, the deploy fails. A missing handler file gives an error that tells you to run your build, and a missing or empty frontend output directory gives Forge's own manifest error, as `forge deploy` would. forge-sim cannot tell whether the output is out of date, so a stale build deploys and runs as it is.
+
+```ts
+// Run `tsc` / `vite build` before the test run (e.g. in package.json pretest).
+const sim = createSimulator();
+await sim.deploy('./my-manual-app');          // handlers load from app.package.path
+await sim.invoke('getText', { from: 'test' }); // compiled CJS, __dirname data files and .wasm all work
+const doc = await sim.ui.waitForContent('home-page', 'Hello');  // the prebuilt UI Kit bundle renders headless
+```
+
+Notes:
+
+- Prebuilt frontends can have `@forge/react` and `@forge/bridge` inlined. Backend `require('@forge/*')` calls load the packages from your packaged output, so `app.package.path` must contain its dependencies, `@forge/*` included, in its own `node_modules` or inlined by your bundler. A require that resolves outside that directory fails with `Cannot find module`, as it would on Forge.
+- A `.wasm` import needs Node 22.19 or later, or 24.5 or later. On an older Node, run the tests with `NODE_OPTIONS=--experimental-wasm-modules`.
+- Default Vite builds render headless. forge-sim handles the modulepreload polyfill and similar DOM access while the bundle loads. If your bundle reads a browser global that Node lacks while it loads, the error names that global and suggests deferring DOM access or testing with `forge-sim dev`. Other load-time errors come through unchanged.
+- A dynamic import that a Parcel build resolves through an HTML importmap fails to resolve in a headless render. [Parcel importmap-based dynamic imports](../local-development/manual-packaging.md#parcel-importmap-based-dynamic-imports) gives the workarounds.
+- A prebuilt bundle gets a one-time warning when its `@forge/react` uses a different reconcile protocol version from the one forge-sim is verified against. That version is not the npm major. `@forge/react` 12.x, for example, uses protocol 11.
+- Deploy again after a rebuild. A redeploy loads the handler files and the CommonJS modules they require afresh, and the next render reads the prebuilt frontend again, including the bundle file names in its entry HTML. A rebuild with no redeploy is only partly picked up: the handlers keep running the code they loaded, and a render keeps the bundle file names it read before, so it fails with `Cannot find module` when the rebuild renamed them. `forge-sim dev` picks up rebuilds live.
+
 ### View Events: submit, close, refresh
 
-In real Forge, `view.submit()`, `view.close()`, and `view.refresh()` (from `@forge/bridge`) are handled by the host product (Jira, Confluence). In forge-sim's headless mode, these emit events you can listen for in tests.
+In Forge, the host product, such as Jira or Confluence, handles `view.submit()`, `view.close()` and `view.refresh()` from `@forge/bridge`. In a headless render, forge-sim emits them as events you can listen for in tests.
 
-This is particularly useful for **custom fields**, **workflow modules**, and any module with multiple views (edit → submit → view transition).
+Listen for them when you test custom fields, workflow modules and other modules where an edit view submits a value and another view shows it.
 
 #### Custom field subviews
 
-forge-sim's manifest parser splits custom fields into sub-module keys automatically:
+forge-sim gives each entry point of a custom field its own module key. A `jira:customFieldType` with the key `priority-score` renders as `priority-score--view` and `priority-score--edit`.
 
-- `jira:customFieldType` key `priority-score` → `priority-score--view` and `priority-score--edit`
-
-Each sub-module renders independently with its own ForgeDoc:
+The suffix exists only so a test can address each entry point. Either sub-module renders with `context.moduleKey === 'priority-score'` and an `extension.entryPoint` of `view` or `edit`. It also gets the `fieldId`, `fieldType` (ARI), `renderContext`, `experience` and `fieldValue` that Jira hands the entry point, as [Custom Fields](../reference/module-contexts.md#custom-fields) in the module contexts reference describes. Each sub-module renders independently with its own ForgeDoc:
 
 ```ts
 it('renders view and edit sub-modules', async () => {
@@ -823,51 +923,45 @@ it('edit view submits the new value', async () => {
   });
 
   await sim.ui.render('priority-score--edit');
-  const doc = sim.ui.getForgeDoc('priority-score--edit')!;
+  const doc = (await sim.ui.settle('priority-score--edit'))!;
 
   // Fill in the form and save
   const saveBtn = sim.ui.findByTypeAndText(doc, 'Button', 'Save');
   await sim.ui.interact(saveBtn, 'onClick');
 
-  expect(submitted).toEqual({ value: 99 });
+  expect(submitted).toBe(99);
 });
 ```
 
-#### Full edit → view transition flow
+#### Showing a submitted value in the view
 
-forge-sim doesn't auto-transition between views (that's the host product's job). Instead, you orchestrate it yourself. Capture the submit, then re-render the view with the new value:
+Moving from the edit view back to the view is the host product's job, so your test does it by rendering the view. forge-sim does store the submitted value, as the host does. An edit entry point's `view.submit(value)` stores `value` exactly as passed, for the issue the edit entry point rendered on. The next render of either entry point for that issue reports it as `extension.fieldValue`:
 
 ```ts
 it('submit from edit updates the view', async () => {
-  let submittedPayload: any;
-  sim.ui.onSubmit((_key, payload) => {
-    submittedPayload = payload;
-  });
-
-  // 1. Render view — shows current value
-  await sim.ui.render('priority-score--view');
-  expect(sim.ui.getTextContent(sim.ui.getForgeDoc('priority-score--view')!))
-    .toContain('Current value: 42');
-
-  // 2. Render edit and submit
-  await sim.ui.render('priority-score--edit');
-  const editDoc = sim.ui.getForgeDoc('priority-score--edit')!;
+  // 1. Render edit on an issue and save
+  await sim.ui.render('priority-score--edit', { issueKey: 'PROJ-1' });
+  const editDoc = (await sim.ui.settle('priority-score--edit'))!;
   await sim.ui.interact(
     sim.ui.findByTypeAndText(editDoc, 'Button', 'Save'),
     'onClick',
   );
 
-  // 3. Capture the payload and re-render view with new context
-  expect(submittedPayload).toEqual({ value: 99 });
-  await sim.ui.render('priority-score--view', {
-    context: { fieldValue: submittedPayload.value },
-  });
+  // 2. The submit stored the value, as Jira would
+  expect(sim.ui.getFieldValue('priority-score', 'PROJ-1')).toBe(99);
+
+  // 3. The view entry point for that issue renders it
+  await sim.ui.render('priority-score--view', { issueKey: 'PROJ-1' });
+  const viewDoc = await sim.ui.waitForContent('priority-score--view', '99');
+  expect(sim.ui.getTextContent(viewDoc)).toContain('99');
 });
 ```
 
+To start from a known value, seed it with `sim.ui.setFieldValue('priority-score', 10, 'PROJ-1')` before the render, or pass it for one render with `context: { fieldValue: 10 }`. A value passed in `context` wins over the stored one.
+
 #### Close and refresh events
 
-Same pattern for `view.close()` and `view.refresh()`:
+`view.close()` and `view.refresh()` work the same way:
 
 ```ts
 sim.ui.onClose((moduleKey, payload) => {
@@ -893,42 +987,31 @@ unbind(); // stop listening
 
 ## Tips
 
-**One simulator per `describe` block.** Create in `beforeAll`, stop in `afterAll`. This keeps tests isolated while sharing the deploy overhead.
+Use one simulator per `describe` block. Create it in `beforeAll` and stop it in `afterAll`, before you create another. Only one simulator is active in a process at a time. Once a second one exists, app code deployed into the first talks to the second, and forge-sim prints a warning.
 
-**Use `sim.sql.start()` only when needed.** It launches an embedded MySQL process. If your app doesn't use `@forge/sql`, skip it; tests will be faster.
-
-**Mock product APIs before deploy.** If your app's scheduled triggers hit Jira/Confluence on startup, set up mocks first:
+You can read KVS, SQL and queue state directly. Assert on it as well as on what the resolver returns:
 
 ```ts
-beforeAll(async () => {
-  sim = createSimulator();
-  sim.mockProductRoutes('jira', { /* ... */ });
-  await sim.sql.start();
-  await sim.deploy('./my-app');  // Safe — API calls during deploy hit mocks
-});
-```
-
-**Assert on internals.** Unlike production Forge, you have direct access to KVS, SQL, and queues. Use them for assertions instead of only testing through resolvers:
-
-```ts
-// Instead of just checking the resolver response...
+// Check the resolver response...
 const result = await sim.invoke('deleteItem', { id: '123' });
 expect(result.success).toBe(true);
 
-// ...also verify the actual state
+// ...and the state it left behind
 const item = await sim.kvs.get('item:123');
 expect(item).toBeUndefined();
 ```
 
-**`sim.stop()` cleans up everything.** It stops the MySQL process, clears state, and resets the global simulator reference. Always call it in `afterAll`.
+`sim.stop()` shuts down MySQL and restores the environment variables a deploy set. A test that skips it leaves those variables in place for the next simulator.
+
+In CI, cache the MySQL binary as [SQL Tests](#sql-tests) describes, and unset `ANTHROPIC_API_KEY` or queue an LLM mock before every `chat()` call, as [Real API fallthrough](#real-api-fallthrough) explains. A test run can reach the network without `sim.loadAuthFromEnv()`, for example through a `fetch()` to an external URL, an unmocked Forge Remote, or a `withProvider()` call with a token the test seeded. [What leaves your machine](../ai/README.md#what-leaves-your-machine) lists every case.
 
 ---
 
 ## Debugging Tests
 
-Breakpoints work in your test files **and** in your app source: forge-sim's loader transpiles `.ts`/`.tsx`/`.jsx` app modules with inline source maps, so you can step from a test straight into the resolver it invokes.
+Breakpoints work in your test files and in your app source. forge-sim bundles your app with source maps, so you can step from a test straight into the resolver it invokes.
 
-The zero-config way is VS Code's **JavaScript Debug Terminal** (Command Palette → "Debug: JavaScript Debug Terminal"). Open one, set breakpoints, run the tests in it:
+The simplest way is VS Code's JavaScript Debug Terminal, which needs no launch configuration. Open one with "Debug: JavaScript Debug Terminal" from the Command Palette, set breakpoints, and run the tests in it:
 
 ```bash
 npx vitest run                                  # whole suite
@@ -952,28 +1035,25 @@ For an F5 launch configuration, run vitest through Node directly and disable fil
 }
 ```
 
-The [Vitest VS Code extension](https://marketplace.visualstudio.com/items?itemName=vitest.explorer) also works; it adds per-test run/debug buttons in the editor gutter using the same attach mechanism.
+The [Vitest VS Code extension](https://marketplace.visualstudio.com/items?itemName=vitest.explorer) also works. It adds run and debug buttons beside each test in the editor gutter.
 
-Two notes:
+Timeouts keep counting while you sit at a breakpoint. If the test has run past `testTimeout` by the time you resume, it fails. For debug sessions, raise the timeout in `vitest.config.ts` or pass `--testTimeout=0`. A breakpoint inside `beforeAll` or `beforeEach` runs against `hookTimeout`, which `--hookTimeout=0` turns off. `sim.ui.waitForContent()` and `sim.ui.settle()` have their own 5-second limits. Pass a larger number of milliseconds as the third argument to `waitForContent()`, or `{ timeoutMs }` to `settle()`.
 
-- **Timeouts still count wall-clock time.** Sitting at a breakpoint past `testTimeout` fails the test when you resume. Bump the timeout in `vitest.config.ts` (or pass `--testTimeout=0`) for debug sessions.
-- **Debugging the dev server instead of tests?** See [Local development § Debugging](../local-development/README.md#debugging).
+To debug the dev server, see [Debugging](../local-development/README.md#debugging) in the local development guide.
 
 ---
 
 ## Common Gotchas
 
-The things that have eaten the most debugging time. Check here first when a test does something weird.
+### Follow `render()` with `waitForContent()` when you load data in useEffect()
 
-### `useEffect` + `invoke()` returns the loading state
+`sim.ui.render()` resolves before a `useEffect` has loaded the component's data. Wait for the content you expect, as [Your First Test](#your-first-test) shows.
 
-`sim.ui.render()` only awaits the **initial** reconcile. If your component fetches data in a `useEffect` and re-renders when it lands, the rendered tree from `render()` is the pre-fetch state (`<Text>Loading…</Text>` or similar). Fix: chase it with `sim.ui.waitForContent(moduleKey, expectedText)`, which waits for the text **and** for the UI to settle (renders quiet, zero pending invokes), so the doc it returns is safe to `fillField`/`interact` with immediately. If you rendered manually and don't have a text landmark, `await sim.ui.settle(moduleKey)` does the same settling without the text match. Same applies to the MCP `forge_ui_render` tool; use `forge_ui_wait_for` to settle. See [renderer.md § Server-mode useEffect and async state](../reference/renderer.md#server-mode-useeffect-and-async-state).
+### Scheduled triggers fire during `deploy()`
 
-### Scheduled triggers fire during `deploy()` — mock product APIs first
+Every scheduled trigger fires once during `sim.deploy()`, as it would within minutes of a Forge deploy. That is what runs migration triggers before your tests touch the database. It has two consequences:
 
-**Every** scheduled trigger fires once during `sim.deploy()`. This mirrors real Forge (each scheduled trigger starts ~5 minutes after deployment, and redeploys reset them all), and it's what runs migration triggers before your tests touch the database. Two consequences:
-
-1. If a scheduled handler calls `requestJira()`, set up mocks **before** deploy:
+1. If a scheduled handler calls `requestJira()`, set up mocks before deploy:
 
 ```ts
 sim = createSimulator();
@@ -982,7 +1062,7 @@ await sim.sql.start();
 await sim.deploy('./my-app');                  // safe now
 ```
 
-2. If a scheduled job has side effects you don't want on every deploy (daily digest, outbound webhook), opt out and fire it explicitly:
+2. If a scheduled job has side effects you don't want on every deploy, such as a daily digest or an outbound webhook, opt out and fire it explicitly:
 
 ```ts
 await sim.deploy('./my-app', { fireScheduledTriggers: false });
@@ -990,45 +1070,32 @@ await sim.deploy('./my-app', { fireScheduledTriggers: false });
 await sim.fireScheduledTrigger('daily-digest');
 ```
 
-### `sim.sql.start()` order with migrations
+### The first `@forge/sql` call boots MySQL
 
-If your app runs migrations from a scheduled trigger, `sim.sql.start()` must run **before** `sim.deploy()`: scheduled triggers fire during deploy, so otherwise the migration trigger fires against a non-existent database and fails. Always:
-
-```ts
-await sim.sql.start();
-await sim.deploy('./my-app');
-```
-
-### `@forge/sql` has no shim, and that's intentional
-
-Unlike `@forge/api` / `@forge/kvs` / etc., there is no `forge-sim/shims/forge-sql` alias. The real `@forge/sql` package talks to the simulator through a runtime hook (`global.__forge_fetch__`) that `createSimulator()` installs automatically. If you add it to your `vitest.config.ts` alias map, you'll get module-resolution errors. Just leave it out.
+MySQL starts on the app's first `@forge/sql` call, and the wait lands inside whichever trigger, resolver or render queries first. [SQL Tests](#sql-tests) shows how to start it up front.
 
 ### `sim.reset()` wipes mocks too
 
-`sim.reset()` is total: KVS, SQL, queues, resolvers, logs, LLM mocks, the lot, including module wiring (consumer registrations, entity schemas), so you must re-`deploy()` after a reset. If your tests share a sim across `it()` blocks via `beforeAll`/`afterAll`, calling `reset()` between tests can wipe the mock product routes you set up in `beforeAll`. Either re-mock in `beforeEach`, or use targeted resets like `sim.llm.reset()` / `sim.kvs.clear()` / `sim.queue.clear()` that leave the rest alone.
+`sim.reset()` clears the deployed app and its data, and with them every product API and LLM mock. Redeploy after a reset. [`sim.reset()`](../reference/api.md#simreset) in the programmatic API reference lists what a reset clears and what survives it.
 
-The targeted `clear()` methods are safe `beforeEach` hygiene by design: they wipe runtime *data* but preserve module *wiring*. `sim.queue.clear()` keeps consumers registered; `sim.kvs.clear()` keeps entity schemas. Wiring only changes at `deploy()` and `reset()`.
+If your tests share a simulator across `it()` blocks through `beforeAll` and `afterAll`, calling `reset()` between tests wipes the mock product routes you set up in `beforeAll`. Either set up the mocks and deploy again in `beforeEach`, or use targeted resets such as `sim.llm.reset()`, `sim.kvs.clear()` and `sim.queue.clear()`, which leave the rest alone.
 
-### Function-prop equality across renders
+The targeted `clear()` methods clear data and keep what the deploy registered, so they are safe in `beforeEach`. `sim.queue.clear()` keeps consumers registered, and `sim.kvs.clear()` keeps entity schemas.
 
-ForgeDoc serializes function props as `{ __fn__: '<id>' }` tokens, and **each render produces fresh IDs**. Don't snapshot a tree expecting `onClick` IDs to be stable, and don't compare two ForgeDocs structurally if either has handlers. See [renderer.md § Function serialization](../reference/renderer.md#function-serialization-__id__).
+### Comparing ForgeDoc trees with functions
 
-Gotchas that live in the browser rather than the test runner (Atlaskit theming, `React.StrictMode`) are in [Local development § Common gotchas](../local-development/README.md#common-gotchas). MCP-specific gotchas (stale daemon after rebuild) are in [MCP server § Common gotchas](../ai/mcp.md#common-gotchas).
+In a test, function props in the ForgeDoc are the live handler functions, each tagged with a `__id__`. An inline handler is a new function, with a new `__id__`, on every render, so don't snapshot a tree expecting handlers such as `onClick` to stay the same across renders. See [Function props](../reference/renderer.md#function-props-__id__) in the renderer reference.
+
+Gotchas that come from the browser, such as Atlaskit theming and `React.StrictMode`, are under [Common gotchas](../local-development/README.md#common-gotchas) in the local development guide. Gotchas specific to the MCP server, such as stale code after a rebuild, are under [Common gotchas](../ai/mcp.md#common-gotchas) in the MCP server guide.
 
 ---
 
-## Doc examples are tested
+## Upgrading from 0.x
 
-Every TypeScript code block in `README.md` and `docs/**/*.md` is typechecked against the live source API (`src/__tests__/docs-examples-typecheck.test.ts`), and yaml manifest blocks are parsed for unknown module types. New blocks are guarded automatically: a bare ` ```ts ` fence is checked by default.
-
-Three fence flags control this (they go after the language token, and are invisible in rendered markdown):
-
-| Fence | Meaning |
-|-------|---------|
-| ` ```ts ` | Typechecked (the default) |
-| ` ```ts no-check ` | Skipped — for output shapes, type-signature listings, and pseudo-code |
-| ` ```ts run=<file>#<region> ` | Must match a `// #region <name>` of a real test file that executes in the normal suite |
-
-Fragment blocks (no imports) compile inside an ambient world where `sim`, `createSimulator`, `route`, `WhereConditions`, etc. are already declared, the context a reader carries between blocks. Blocks with imports must be copy-paste runnable as-is.
-
-To make an example *executable*, add it as a `// #region` in a test under `src/__tests__/docs-examples/` (or in the fixture app at `src/__tests__/fixtures/docs-sample-app/`), then flag the doc block with `run=<file>#<region>`; the path resolves relative to `src/__tests__/`. `docs-examples-sync.test.ts` keeps the two in lockstep (whitespace-normalized), so the example in the docs is exactly the code that ran.
+> [!WARNING]
+> **Test configuration changed in 1.0.** If you are upgrading from 0.x, change your test runner config before running your tests:
+>
+> 1. Delete every `@forge/*` entry from the alias map (`resolve.alias` in Vitest, `moduleNameMapper` in Jest). A test file or helper that imports a package with a leftover entry fails with a module-not-found error. Under Vitest it reads `Cannot find package '@forge/<name>'`.
+> 2. If a test file loads `@forge/bridge` or `@forge/react`, add `forge-sim/setup` to the runner's setup files, as shown in [Test Runner Configuration](#test-runner-configuration).
+>
+> The `put()` and `download()` helpers on the object store are also gone from app code. Seed test data with `sim.objectStore.seedObject({ key, data, contentType? })`.

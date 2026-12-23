@@ -32,7 +32,10 @@ export interface LlmToolCall {
   id: string;
   type: 'function';
   index: number;
-  function: { name: string; arguments: Record<string, unknown> | string };
+  // Real @forge/llm types this `object` (requests and responses share the
+  // ToolCall interface). We additionally tolerate a JSON string at runtime —
+  // models emit that — but the declared type must match upstream.
+  function: { name: string; arguments: object };
 }
 
 export interface LlmTool {
@@ -124,26 +127,37 @@ interface AnthropicResponse {
 const MODEL_MAP: Record<string, string> = {
   // Exact Forge model IDs → Anthropic. Source of truth:
   // https://developer.atlassian.com/platform/forge/runtime-reference/forge-llms-models/
+  'claude-opus-5-5': 'claude-opus-5-5',
   'claude-opus-5': 'claude-opus-5',
   'claude-opus-4-8': 'claude-opus-4-8',
   'claude-opus-4-7': 'claude-opus-4-7',
   'claude-opus-4-6': 'claude-opus-4-6',
+  'claude-sonnet-5-5': 'claude-sonnet-5-5',
   'claude-sonnet-5': 'claude-sonnet-5',
   'claude-sonnet-4-6': 'claude-sonnet-4-6',
   'claude-sonnet-4-5-20250929': 'claude-sonnet-4-5-20250929',
+  'claude-haiku-5-5': 'claude-haiku-5-5',
   'claude-haiku-4-5-20251001': 'claude-haiku-4-5-20251001',
   'claude-3-7-sonnet-20250219': 'claude-3-7-sonnet-20250219',
   'claude-3-5-haiku-20241022': 'claude-3-5-haiku-20241022',
 };
 
+// The supported-models table on the page above, as it read on 2026-12-21
+// (page last updated 2026-11-23). claude-sonnet-4-5-20250929 is listed there
+// as deprecated. Atlassian's changelog announced that from 2026-11-30 the
+// `list` API stops returning it and chat requests to it fail; the table had
+// not caught up, so the entry stays, as deprecated, until the table drops it.
 const AVAILABLE_MODELS: ModelInfo[] = [
+  { model: 'claude-opus-5-5', status: 'active' },
   { model: 'claude-opus-5', status: 'active' },
   { model: 'claude-opus-4-8', status: 'active' },
   { model: 'claude-opus-4-7', status: 'active' },
   { model: 'claude-opus-4-6', status: 'active' },
+  { model: 'claude-sonnet-5-5', status: 'active' },
   { model: 'claude-sonnet-5', status: 'active' },
   { model: 'claude-sonnet-4-6', status: 'active' },
-  { model: 'claude-sonnet-4-5-20250929', status: 'active' },
+  { model: 'claude-sonnet-4-5-20250929', status: 'deprecated' },
+  { model: 'claude-haiku-5-5', status: 'active' },
   { model: 'claude-haiku-4-5-20251001', status: 'active' },
 ];
 
@@ -176,6 +190,19 @@ export class SimulatedLLM {
    */
   setApiKey(key: string): void {
     this.configApiKey = key;
+  }
+
+  /** The config key set by `setApiKey()`, or null (the env key is not included). */
+  getConfigApiKey(): string | null {
+    return this.configApiKey;
+  }
+
+  /**
+   * Forget the config key (`sim.unloadAuth()`). An ANTHROPIC_API_KEY in the
+   * process env still applies at call time — it is not forge-sim's to unload.
+   */
+  clearApiKey(): void {
+    this.configApiKey = null;
   }
 
   /**

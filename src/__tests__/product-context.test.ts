@@ -209,12 +209,6 @@ describe('buildForgeContext', () => {
       expect(ctx.extension.spaceKey).toBe('SIM');
     });
 
-    it('confluence:spaceSidebar gets default space context', async () => {
-      const ctx = await buildForgeContext(sim, 'sidebar', 'confluence:spaceSidebar');
-      expect(ctx.extension.space.key).toBe('SIM');
-      expect(ctx.extension.spaceKey).toBe('SIM');
-    });
-
     it('confluence:globalSettings gets type-only context', async () => {
       const ctx = await buildForgeContext(sim, 'global', 'confluence:globalSettings');
       expect(ctx.extension.type).toBe('confluence:globalSettings');

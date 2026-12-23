@@ -150,13 +150,123 @@ function unwrapMockResponse(value: unknown): {
 }
 
 /**
- * Default handler that returns a helpful error for unmocked API calls.
+ * Permissive answer for an UNMOCKED permission check, in the exact shape the
+ * real `@forge/auth` expects — so `authorize()` keeps its documented
+ * "unmocked → permissive true" posture (same as `hasScope()`).
+ *
+ * This used to live in the `@forge/api` shim, which could see the 501 status
+ * and short-circuit. The real `authorize()` only gets `res.json()` and so
+ * cannot tell "unmocked" from "denied"; it feeds whatever JSON it receives
+ * into @forge/auth's own logic. Moving the default here keeps the behavior
+ * while letting the REAL permission logic compute it — and, being at the
+ * product-API layer, it serves bundled apps too.
+ *
+ * Shapes measured from the shipped package:
+ *  - Jira (auth/out/jira/index.js:9-34): POST /rest/api/3/permissions/check
+ *    with {accountId, projectPermissions:[{permissions, issues|projects}]};
+ *    a check passes when the response's matching entry carries an entity
+ *    list EQUAL to the requested one — so echo the request back.
+ *  - Confluence (auth/out/confluence/index.js:7-25): POST
+ *    /rest/api/content/{id}/permission/check → {hasPermission}.
+ *
+ * Returns null when the route isn't a permission check, leaving the 501 (and
+ * its "register a handler" guidance) intact for everything else.
+ */
+function permissivePermissionCheck(
+  product: string,
+  path: string,
+  options?: ProductApiRequest,
+): ProductApiResponse | null {
+  const method = (options?.method ?? 'GET').toUpperCase();
+  if (method !== 'POST') return null;
+  const pathname = path.split('?')[0];
+
+  if (product === 'jira' && pathname === '/rest/api/3/permissions/check') {
+    let requested: Array<Record<string, any>> = [];
+    try {
+      requested = JSON.parse(String(options?.body ?? '{}')).projectPermissions ?? [];
+    } catch {
+      return null; // unparseable body isn't ours to answer
+    }
+    const projectPermissions = requested.flatMap((entry) =>
+      (entry.permissions ?? []).map((permission: string) => ({
+        permission,
+        ...(entry.issues !== undefined ? { issues: entry.issues } : {}),
+        ...(entry.projects !== undefined ? { projects: entry.projects } : {}),
+      })),
+    );
+    return makeResponse(200, { projectPermissions });
+  }
+
+  if (product === 'confluence' && /^\/rest\/api\/content\/[^/]+\/permission\/check$/.test(pathname)) {
+    return makeResponse(200, { hasPermission: true });
+  }
+
+  return null;
+}
+
+// ── "No mock answered" signal ───────────────────────────────────────────
+//
+// Callers that fall back to a real backend (the jira/confluence/bitbucket
+// real handler below, remote-proxy.ts, seam-fetch.ts handleThirdParty) need
+// to know whether a MOCK answered — never whether the status was 404 or 501.
+// The status cannot decide it: a mock can return either on purpose
+// (`mockResponse(404)` for "issue not found", `mockResponse(501)` for a down
+// upstream), and that answer is final — it never sends the call on to the
+// real site or provider. So the mock layer stamps its own "nothing answered"
+// responses, as a non-enumerable symbol property (invisible to JSON and to
+// app code), and the fallbacks read the stamp.
+
+/**
+ * Why the mock layer had no answer for a request:
+ *  - `'unmocked'` — nothing is registered for the target at all (the default
+ *    501 handler, or no handler: "Unknown product").
+ *  - `'no-route-matched'` — routes are registered for the target, none
+ *    matched (the 404 "No mock route matched" answer).
+ */
+export type NoMockAnswer = 'unmocked' | 'no-route-matched';
+
+const NO_MOCK_ANSWER = Symbol.for('forge-sim.productApi.noMockAnswer');
+
+function markNoMockAnswer(res: ProductApiResponse, why: NoMockAnswer): ProductApiResponse {
+  Object.defineProperty(res, NO_MOCK_ANSWER, { value: why, enumerable: false });
+  return res;
+}
+
+/**
+ * Why no mock answered `res`, or `undefined` when something did answer: a
+ * mock route or `mock()` handler (whatever status it chose), the real
+ * backend, or one of the sim's own synthesized answers.
+ */
+export function noMockAnswer(res: ProductApiResponse | null | undefined): NoMockAnswer | undefined {
+  if (res === null || typeof res !== 'object') return undefined;
+  return (res as unknown as Record<symbol, NoMockAnswer | undefined>)[NO_MOCK_ANSWER];
+}
+
+/**
+ * Default handler for a call nothing answers. The hint names the fix on
+ * every channel, since the caller may be a test, an MCP session or
+ * `forge-sim dev`, and for a GraphQL operation the operation-name mock.
  */
 function unmockedHandler(product: string): ProductApiHandler {
-  return (path: string) => {
-    return makeResponse(501, {
-      error: `Unmocked ${product} API call: ${path}. Register a handler with sim.mockProductApi('${product}', handler)`,
-    });
+  return (path: string, options?: ProductApiRequest) => {
+    const method = (options?.method ?? 'GET').toUpperCase();
+    const route = `${method} ${path.split('?')[0]}`;
+    const operation = product === STARGATE && isGraphqlPath(path)
+      ? extractOperationName(parseGraphqlBody(options)?.query ?? '')
+      : null;
+    const byOperation = product === STARGATE && isGraphqlPath(path)
+      ? (operation
+          ? `Mock the operation by name: sim.mockGraphQL({ '${operation}': body })`
+          : `Mock the anonymous operation with the catch-all: sim.mockGraphQL({ '*': body })`) +
+        ` in tests, forge_mock_graphql over MCP, or the "graphql" key in .forge-sim/mocks.json for forge-sim dev. Or mock the route: `
+      : 'Mock the route: ';
+    return markNoMockAnswer(makeResponse(501, {
+      error: `Unmocked ${product} API call: ${route}. ${byOperation}` +
+        `sim.mockProductRoutes('${product}', { '${route}': body }) in tests, forge_mock_routes over MCP, ` +
+        `or .forge-sim/mocks.json for forge-sim dev. Or connect a site: forge-sim dev connects by default, ` +
+        `the MCP server and daemon with --connect, tests with sim.loadAuthFromEnv().`,
+    }), 'unmocked');
   };
 }
 
@@ -164,7 +274,28 @@ function unmockedHandler(product: string): ProductApiHandler {
 //
 // PAT-only auth hits the site URL directly (https://{site}/), not the
 // api.atlassian.com OAuth gateway, so we just need the product list.
-const REAL_API_PRODUCTS = ['jira', 'confluence', 'bitbucket'] as const;
+// `stargate` is where the real @forge/api sends requestGraph,
+// requestTeamworkGraph, requestConnectedData, requestAtlassian and the
+// privacy API (api/out/api/fetch.js:192-195); connected, it reaches the
+// site's gateway at /gateway/api.
+const REAL_API_PRODUCTS = ['jira', 'confluence', 'bitbucket', 'stargate'] as const;
+const STARGATE = 'stargate';
+
+/** The two GraphQL endpoints on the gateway (api/out/api/fetch.js:152-171). */
+function isGraphqlPath(path: string): boolean {
+  const clean = path.split('?')[0];
+  return clean === '/graphql' || clean === '/graphql/twg';
+}
+
+function parseGraphqlBody(options?: ProductApiRequest): { query?: string; variables?: Record<string, any>; operationName?: string } | null {
+  if ((options?.method ?? 'GET').toUpperCase() !== 'POST' || typeof options?.body !== 'string') return null;
+  try {
+    const body = JSON.parse(options.body);
+    return body && typeof body === 'object' ? body : null;
+  } catch {
+    return null;
+  }
+}
 
 // ── GraphQL types ───────────────────────────────────────────────────────
 
@@ -187,11 +318,22 @@ export class SimulatedProductApi {
   private handlers = new Map<string, ProductApiHandler>();
   private mockRouteHandlers = new Map<string, ProductApiHandler>();
   /**
+   * Full-replacement mocks from `mock()` (`sim.mockProductApi`), per product.
+   * Connecting a real site never overwrites one: a mock wins over the real
+   * backend whichever was set up first.
+   * `behindRoutes` is set when `mockRoutes()` was called AFTER `mock()`: the
+   * routes then answer first and the full mock answers whatever they don't
+   * match — it is never dropped in favour of the real site. A later `mock()`
+   * puts it back in front of everything (full replacement).
+   */
+  private fullMocks = new Map<string, { handler: ProductApiHandler; behindRoutes: boolean }>();
+  /**
    * Per-product accumulated mock routes, keyed "METHOD pathPattern".
    * `mockRoutes()` MERGES into this table (eval-6 F2) — repeated calls add
    * routes as if they'd all been passed in one call; re-registering the
-   * same METHOD+pattern updates the response in place (Map.set keeps the
-   * original insertion position, preserving first-match-wins ordering).
+   * same METHOD+pattern updates the response in place. Matching is
+   * longest-prefix-wins (adversarial 1019 F13), so insertion order only
+   * breaks ties between equal-length patterns.
    */
   private mockRouteTables = new Map<
     string,
@@ -215,8 +357,8 @@ export class SimulatedProductApi {
 
   constructor() {
     // Set up defaults that return helpful errors
-    for (const product of ['jira', 'confluence', 'bitbucket']) {
-      this.handlers.set(product, unmockedHandler(product));
+    for (const product of REAL_API_PRODUCTS) {
+      this.installPrimaryHandler(product);
     }
   }
 
@@ -230,7 +372,15 @@ export class SimulatedProductApi {
 
   /**
    * Connect to real Atlassian APIs using a PAT account.
-   * Mock routes still take priority — real API is the fallback.
+   *
+   * Mocks always take priority, on every mock target and in any order: only
+   * jira/confluence/bitbucket ever get a real handler, and it consults the
+   * mock route table (and a full mock behind it) first; a full-replacement
+   * `mock()` handler is left in place; every other key (remotes, provider
+   * remotes, `stargate`, ...) keeps its mock table as its primary handler,
+   * whether that table was registered before or after this call. A mock's
+   * answer is final whatever its status (see `noMockAnswer`); the real API
+   * is only the fallback for a call no mock answers.
    *
    * Atlassian OAuth was removed; only PAT is supported now. PATs don't
    * expire so there's no token-refresh callback to wire.
@@ -240,7 +390,7 @@ export class SimulatedProductApi {
 
     // Set up real API handlers for each product
     for (const product of REAL_API_PRODUCTS) {
-      this.handlers.set(product, this.createRealHandler(product));
+      this.installPrimaryHandler(product);
     }
 
     console.log(`  📡 Connected to real APIs as ${account.name} @ ${account.site}`);
@@ -251,11 +401,72 @@ export class SimulatedProductApi {
    */
   disconnectRealApis(): void {
     this.realApiAccount = null;
-    for (const product of ['jira', 'confluence', 'bitbucket']) {
-      if (!this.mockRouteHandlers.has(product)) {
-        this.handlers.set(product, unmockedHandler(product));
-      }
+    for (const product of REAL_API_PRODUCTS) {
+      this.installPrimaryHandler(product);
     }
+  }
+
+  private static isRealApiProduct(product: string): boolean {
+    return (REAL_API_PRODUCTS as readonly string[]).includes(product);
+  }
+
+  /**
+   * (Re)install a product's primary handler from the current state, so the
+   * answer never depends on the order mocks and the connection were set up:
+   *   full `mock()` handler registered last  >  real handler (mock routes,
+   *   then a full mock behind them, then the site; jira/confluence/bitbucket
+   *   while connected only)  >  mock route table (then a full mock behind
+   *   it)  >  the 501 "unmocked" handler.
+   */
+  private installPrimaryHandler(product: string): void {
+    const primary = this.pickPrimaryHandler(product);
+    if (!primary) return;
+    // One backend for the gateway: every stargate call, from the real
+    // @forge/api or from sim.productApi.requestGraph(), goes through this
+    // handler, and an operation-name mock is its first layer, ahead of a
+    // route mock, a full mock and the connected site.
+    this.handlers.set(product, product === STARGATE ? this.withOperationMocks(primary) : primary);
+  }
+
+  private pickPrimaryHandler(product: string): ProductApiHandler | null {
+    const full = this.fullMocks.get(product);
+    if (full && !full.behindRoutes) return full.handler;
+    if (this.realApiAccount && SimulatedProductApi.isRealApiProduct(product)) {
+      return this.createRealHandler(product);
+    }
+    const routeHandler = this.mockRouteHandlers.get(product);
+    if (routeHandler) return routeHandler;
+    if (full) return full.handler;
+    if (SimulatedProductApi.isRealApiProduct(product)) return unmockedHandler(product);
+    return null;
+  }
+
+  /**
+   * The operation-name layer of the gateway: a POST to /graphql or
+   * /graphql/twg whose operation (the body's `operationName`, else the name
+   * in the query text) has a `mockGraphQL()` entry, or the `'*'` catch-all,
+   * is answered here. Anything else falls through to the handler behind it.
+   */
+  private withOperationMocks(handler: ProductApiHandler): ProductApiHandler {
+    return async (path: string, options?: ProductApiRequest) => {
+      if (isGraphqlPath(path) && this.graphqlMocks.size > 0) {
+        const body = parseGraphqlBody(options);
+        if (body) {
+          const query = typeof body.query === 'string' ? body.query : '';
+          const operationName = body.operationName ?? extractOperationName(query);
+          const mockHandler = (operationName && this.graphqlMocks.get(operationName))
+            ?? this.graphqlMocks.get('*');
+          if (mockHandler !== undefined) {
+            const raw = typeof mockHandler === 'function'
+              ? await mockHandler(query, body.variables)
+              : mockHandler;
+            const { status, body: responseBody, headers } = unwrapMockResponse(raw);
+            return makeResponse(status, responseBody, headers);
+          }
+        }
+      }
+      return handler(path, options);
+    };
   }
 
   get isRealMode(): boolean {
@@ -288,23 +499,27 @@ export class SimulatedProductApi {
 
   private createRealHandler(product: string): ProductApiHandler {
     return async (path: string, options?: ProductApiRequest): Promise<ProductApiResponse> => {
-      // Check mock routes first — they take priority over real API
+      // Mocks first — they take priority over the real API. The route
+      // table (and a full mock() behind it) answers unless it stamped its
+      // answer "no route matched": a mock that deliberately returns 404 is
+      // the answer, so this never decides on `status !== 404`.
       const mockHandler = this.mockRouteHandlers.get(product);
       if (mockHandler) {
         const mockResult = await mockHandler(path, options);
-        // If mock returned a real match (not 404 from route matching), use it
-        if (mockResult.status !== 404) {
+        if (noMockAnswer(mockResult) === undefined) {
           return mockResult;
         }
       }
 
       // Real API call
       if (!this.realApiAccount) {
-        return makeResponse(501, { error: 'Not connected to real APIs' });
+        return markNoMockAnswer(makeResponse(501, { error: 'Not connected to real APIs' }), 'unmocked');
       }
 
       // PAT hits the site URL directly with HTTP Basic auth (email:token).
-      const baseUrl = `https://${this.realApiAccount.site}`;
+      // The gateway (stargate) is the site's /gateway/api: /graphql lives
+      // there, and so do the other services requestAtlassian reaches.
+      const baseUrl = `https://${this.realApiAccount.site}${product === STARGATE ? '/gateway/api' : ''}`;
       const url = `${baseUrl}${path}`;
       const authHeader = `Basic ${Buffer.from(
         `${this.realApiAccount.email}:${this.realApiAccount.accessToken}`,
@@ -352,7 +567,10 @@ export class SimulatedProductApi {
    * Register a mock handler for a product API.
    */
   mock(product: string, handler: ProductApiHandler): void {
-    this.handlers.set(product, handler);
+    // Recorded so a later connectRealApis() leaves it in place (mocks win
+    // regardless of order). In front of any routes: full replacement.
+    this.fullMocks.set(product, { handler, behindRoutes: false });
+    this.installPrimaryHandler(product);
   }
 
   /**
@@ -360,7 +578,10 @@ export class SimulatedProductApi {
    *
    * Route keys are "METHOD /path" tuples (e.g. "GET /rest/api/3/issue/TEST-1").
    * Method defaults to GET if omitted (just "/rest/api/3/issue/TEST-1").
-   * Path matching is prefix-based so "/rest/api/3/issue" matches "/rest/api/3/issue/TEST-1".
+   * Path matching is prefix-based so "/rest/api/3/issue" matches
+   * "/rest/api/3/issue/TEST-1" — and the LONGEST matching prefix wins, so a
+   * catch-all never shadows a more specific route regardless of which was
+   * registered first.
    *
    * Repeated calls MERGE (eval-6 F2): routes accumulate across calls as if
    * they'd all been passed in one call. Re-registering the same
@@ -373,8 +594,8 @@ export class SimulatedProductApi {
     routes: Record<string, any | ((path: string, options?: ProductApiRequest) => any)>
   ): void {
     // Merge parsed routes into the per-product table. Map.set on an
-    // existing key updates the value without moving its position, so
-    // first-match-wins ordering stays stable across re-registrations.
+    // existing key updates the value without moving its position; position
+    // only matters as the tie-break between equal-length patterns.
     let table = this.mockRouteTables.get(product);
     if (!table) {
       table = new Map();
@@ -392,35 +613,65 @@ export class SimulatedProductApi {
     // call's handler replaced the previous one, wiping earlier routes).
     let routeHandler = this.mockRouteHandlers.get(product);
     if (!routeHandler) {
-      routeHandler = (path: string, options?: ProductApiRequest) => {
+      routeHandler = async (path: string, options?: ProductApiRequest) => {
         const requestMethod = (options?.method ?? 'GET').toUpperCase();
 
+        // Longest-prefix-wins: the most specific matching route answers, no
+        // matter when it was registered. First-registered used to win, so a
+        // "GET /rest/api/3/issue/" catch-all loaded from mocks.json at boot
+        // shadowed every more specific route added later via the tools API
+        // or MCP (adversarial 1019 F13). Ties on pattern length keep
+        // registration order (strict `>` below).
+        let best: { pathPattern: string; response: any } | null = null;
         for (const { method, pathPattern, response } of this.mockRouteTables.get(product)?.values() ?? []) {
           if (requestMethod === method && (path === pathPattern || path.startsWith(pathPattern))) {
-            // Resolve the route value — function form OR static value.
-            const raw = typeof response === 'function' ? response(path, options) : response;
-            // Unwrap the (optional) mockResponse() shape into a status/body/headers
-            // triple. Bare values become 200 OK bodies. Throws on the `__status`
-            // footgun so the next agent finds the right helper fast.
-            const { status, body, headers } = unwrapMockResponse(raw);
-            return makeResponse(status, body, headers);
+            if (!best || pathPattern.length > best.pathPattern.length) best = { pathPattern, response };
           }
         }
-        return makeResponse(404, { error: `No mock route matched: ${requestMethod} ${path}` });
+        if (best) {
+          // Resolve the route value — function form OR static value. Awaited:
+          // an async lambda's `mockResponse(404)` is that 404, not a 200 whose
+          // body is the serialized Promise (`{}`).
+          const raw = typeof best.response === 'function' ? await best.response(path, options) : best.response;
+          // Unwrap the (optional) mockResponse() shape into a status/body/headers
+          // triple. Bare values become 200 OK bodies. Throws on the `__status`
+          // footgun so the next agent finds the right helper fast.
+          const { status, body, headers } = unwrapMockResponse(raw);
+          return makeResponse(status, body, headers);
+        }
+        // No route matched. A full mock() registered before these routes
+        // answers next (mocks win: it is never skipped for the real site);
+        // otherwise say so, stamped so a fallback can tell this apart from
+        // a mock that deliberately answers 404.
+        const fullMock = this.fullMocks.get(product);
+        if (fullMock?.behindRoutes) return fullMock.handler(path, options);
+        return markNoMockAnswer(
+          makeResponse(404, { error: `No mock route matched: ${requestMethod} ${path}` }),
+          'no-route-matched',
+        );
       };
       // Store as mock route handler (real API handler checks this first)
       this.mockRouteHandlers.set(product, routeHandler);
     }
 
-    // If not in real mode, also set as the primary handler
-    if (!this.realApiAccount) {
-      this.handlers.set(product, routeHandler);
-    }
+    // The route table becomes the product's primary handler unless a REAL
+    // handler is installed for it — and the real handler consults this table
+    // first. That holds whether or not a site is connected: a remote,
+    // provider-remote or `stargate` mock registered AFTER a connect is still
+    // the key's handler — without one, request() would answer 501, which
+    // remote-proxy.ts and seam-fetch.ts read as "unmocked" and send to the
+    // real backend. An earlier full `mock()` handler moves behind the routes
+    // and answers what they don't match, so while connected those calls
+    // never reach the real site.
+    const full = this.fullMocks.get(product);
+    if (full) full.behindRoutes = true;
+    this.installPrimaryHandler(product);
   }
 
   /**
-   * Registered mock route keys ("METHOD /path") for a product, in match
-   * order. Handy for surfacing the merged state (MCP tool response).
+   * Registered mock route keys ("METHOD /path") for a product, in
+   * registration order (matching itself is longest-prefix-wins). Handy for
+   * surfacing the merged state (MCP tool response).
    */
   getMockRoutes(product: string): string[] {
     return [...(this.mockRouteTables.get(product)?.keys() ?? [])];
@@ -447,11 +698,21 @@ export class SimulatedProductApi {
 
     const handler = this.handlers.get(product);
     if (!handler) {
-      return makeResponse(501, {
+      return markNoMockAnswer(makeResponse(501, {
         error: `Unknown product: ${product}`,
-      });
+      }), 'unmocked');
     }
     const result = await handler(path, options);
+
+    // Unmocked permission check → permissive default. Fires on both ways a
+    // request can go unanswered: nothing registered for the product at all
+    // (501) and mockRoutes registered but nothing matched (404) — read from
+    // the stamp, not the status, so an app's own mock (route or mock()
+    // handler) keeps its answer whatever status it chose.
+    if (noMockAnswer(result) !== undefined) {
+      const permissive = permissivePermissionCheck(product, path, options);
+      if (permissive) return permissive;
+    }
 
     // Current-user route override. When an acting user is set, the switcher's
     // pick is the authority on "who am I" — it must beat the REAL API too,
@@ -564,110 +825,46 @@ export class SimulatedProductApi {
     for (const [key, value] of Object.entries(mocks)) {
       this.graphqlMocks.set(key, value);
     }
+    this.installPrimaryHandler(STARGATE);
   }
 
   /**
-   * Execute a GraphQL request. Checks mocks first (by operation name),
-   * then falls back to the real Atlassian Gateway if connected.
+   * A GraphQL request to the gateway, on the exact route the real
+   * `@forge/api` takes: POST `stargate` `/graphql` with `{ query, variables }`
+   * (api/out/api/fetch.js:152-160). So an operation-name mock, a stargate
+   * route mock, a full stargate mock and the connected site answer this
+   * call and the app's `requestGraph()` identically.
    */
   async requestGraph(
     query: string,
     variables?: Record<string, any>,
     headers?: Record<string, string>,
   ): Promise<ProductApiResponse> {
-    const operationName = extractOperationName(query);
-
-    // 1. Check mocks — exact operation name match, then '*' catch-all
-    const mockHandler = (operationName && this.graphqlMocks.get(operationName))
-      || this.graphqlMocks.get('*');
-
-    if (mockHandler !== undefined) {
-      const body = typeof mockHandler === 'function'
-        ? await mockHandler(query, variables)
-        : mockHandler;
-      return makeResponse(200, body);
-    }
-
-    // 2. Real API fallback
-    if (!this.realApiAccount) {
-      return makeResponse(501, {
-        error: `Unmocked GraphQL operation: ${operationName ?? '(anonymous)'}. Register a handler with sim.mockGraphQL({ '${operationName ?? '*'}': ... })`,
-      });
-    }
-
-    // PAT-only: tenanted gateway at {site}/gateway/api/graphql with Basic auth.
-    const url = `https://${this.realApiAccount.site}/gateway/api/graphql`;
-    const authHeader = `Basic ${Buffer.from(
-      `${this.realApiAccount.email}:${this.realApiAccount.accessToken}`,
-    ).toString('base64')}`;
-
-    const requestBody: Record<string, any> = { query };
-    if (variables) requestBody.variables = variables;
-
-    try {
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Authorization': authHeader,
-          'Accept': 'application/json',
-          'Content-Type': 'application/json',
-          ...headers,
-        },
-        body: JSON.stringify(requestBody),
-      });
-
-      const responseText = await response.text();
-      let responseJson: any;
-      try {
-        responseJson = JSON.parse(responseText);
-      } catch {
-        responseJson = responseText;
-      }
-
-      return {
-        status: response.status,
-        statusText: response.statusText,
-        headers: Object.fromEntries(response.headers.entries()),
-        ok: response.ok,
-        json: async () => responseJson,
-        text: async () => responseText,
-      };
-    } catch (err: any) {
-      return makeResponse(502, {
-        error: `GraphQL request failed: ${err.message}`,
-      });
-    }
+    return this.request(STARGATE, '/graphql', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, ...(variables ? { variables } : {}) }),
+    });
   }
 
   clear(): void {
     this.handlers.clear();
     this.mockRouteHandlers.clear();
+    this.fullMocks.clear();
     this.mockRouteTables.clear();
     this.graphqlMocks.clear();
     this.realApiAccount = null;
     this.currentUser = null;
-    for (const product of ['jira', 'confluence', 'bitbucket']) {
-      this.handlers.set(product, unmockedHandler(product));
+    for (const product of REAL_API_PRODUCTS) {
+      this.installPrimaryHandler(product);
     }
   }
 }
 
-// ── Route template tag (mirrors @forge/api route) ───────────────────────
-
-/**
- * Template tag that builds a path string, matching @forge/api's `route` tag.
- * Encodes interpolated values for safety.
- */
-export function route(
-  strings: TemplateStringsArray,
-  ...values: any[]
-): string {
-  let result = '';
-  for (let i = 0; i < strings.length; i++) {
-    result += strings[i];
-    if (i < values.length) {
-      result += encodeURIComponent(String(values[i]));
-    }
-  }
-  return result;
-}
+// The string-returning `route` template tag that used to live here (and was
+// re-exported from 'forge-sim') is gone. It did NOT mirror @forge/api's
+// `route`: it always-encoded (real route never encodes path segments — it
+// REJECTS traversal attempts) and returned a bare string, which every real
+// product-request surface refuses with "You must create your route using
+// the 'route' export". Tests should import `route` from '@forge/api' — the
+// shim serves the real implementation.

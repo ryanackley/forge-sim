@@ -12,6 +12,7 @@
 
 import { type IncomingMessage, type ServerResponse } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
+import { applyLocalOriginPolicy, allowLocalUpgrade } from '../local-origin.js';
 import { resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ViteDevServer } from 'vite';
@@ -41,6 +42,16 @@ export interface ToolsServerOptions {
    * so counting `sim.functions` here always showed "0 registered" (eval 3.7).
    */
   getRegisteredFunctionCount?: () => number;
+  /**
+   * Reconnect stored credentials after a Tools-UI deploy/reset — `forge-sim
+   * dev` passes `!offline` (see CreateApiHandlerOptions.connectByDefault).
+   */
+  connectByDefault?: boolean;
+  /**
+   * Re-apply `.forge-sim/mocks.json` after a Tools-API reset — `forge-sim
+   * dev` passes true (see CreateApiHandlerOptions.reapplyMockFile).
+   */
+  reapplyMockFile?: boolean;
 }
 
 export interface ToolsServer {
@@ -91,7 +102,7 @@ export async function handleOAuthCallback(url: URL, res: ServerResponse): Promis
  * WebSocket connections to /__tools/ws get upgraded to the tools WS.
  */
 export function attachToolsToVite(options: ToolsServerOptions): ToolsServer {
-  const { sim, manifest, viteServer, appDir, getRegisteredFunctionCount } = options;
+  const { sim, manifest, viteServer, appDir, getRegisteredFunctionCount, connectByDefault, reapplyMockFile } = options;
   const clients = new Set<WebSocket>();
 
   // Wire the api handler to broadcastStateChange so the Providers panel
@@ -99,6 +110,8 @@ export function attachToolsToVite(options: ToolsServerOptions): ToolsServer {
   const apiHandler = createApiHandler(sim, manifest, {
     broadcastStateChange: (type, data) => broadcast({ type: 'stateChange', changeType: type, data }),
     appDir,
+    connectByDefault,
+    reapplyMockFile,
   });
   let lastTypeErrors: { errors: any[]; critical: any[]; checking: boolean } | null = null;
 
@@ -118,14 +131,8 @@ export function attachToolsToVite(options: ToolsServerOptions): ToolsServer {
     // Strip prefix for internal routing
     const toolsPath = url.pathname.slice(PREFIX.length) || '/';
 
-    // CORS
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
+    // Loopback origins only (see local-origin.ts); a foreign page gets 403.
+    if (!applyLocalOriginPolicy(req, res)) {
       return;
     }
 
@@ -175,6 +182,7 @@ export function attachToolsToVite(options: ToolsServerOptions): ToolsServer {
     httpServer.on('upgrade', (request: any, socket: any, head: any) => {
       const url = new URL(request.url ?? '/', 'http://localhost');
       if (url.pathname === `${PREFIX}/ws`) {
+        if (!allowLocalUpgrade(request, socket)) return;
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit('connection', ws, request);
         });
@@ -920,7 +928,7 @@ async function fireScheduled(key) {
   const res = await fetch(API + '/api/scheduled-trigger', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key }),
+    body: JSON.stringify({ triggerKey: key }),
   });
   const result = await res.json();
   alert(result.statusCode < 400 ? '✅ Success (' + result.statusCode + ')' : '⚠️ Status: ' + result.statusCode + '\\n' + JSON.stringify(result));
@@ -928,12 +936,14 @@ async function fireScheduled(key) {
 
 async function pushQueue() {
   const queue = document.getElementById('queueSelect').value;
-  let payload;
-  try { payload = JSON.parse(document.getElementById('queuePayload').value); } catch { payload = { body: {} }; }
+  // The textarea holds ONE event ({ body, delayInSeconds? }); send it in the
+  // canonical { queueKey, events } shape the API and MCP tool share.
+  let event;
+  try { event = JSON.parse(document.getElementById('queuePayload').value); } catch { event = { body: {} }; }
   const res = await fetch(API + '/api/queue/push', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ queue, ...payload }),
+    body: JSON.stringify({ queueKey: queue, events: [event] }),
   });
   const result = await res.json();
   const el = document.getElementById('queueResult');

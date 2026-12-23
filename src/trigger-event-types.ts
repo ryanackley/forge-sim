@@ -944,7 +944,7 @@ export interface ForgePermissions {
  * Payload for `avi:forge:installed:app`.
  *
  * NOTE: Unlike Jira/Confluence events, lifecycle event payloads do NOT include
- * an `eventType` field. The event name is only available via the function signature.
+ * an `eventType` field, and nothing else in the payload names the event.
  */
 export interface AppInstalledEvent {
   id: string; // installation ID

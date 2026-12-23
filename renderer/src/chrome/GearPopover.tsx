@@ -72,6 +72,12 @@ export interface GearPopoverProps {
   onColorModeChange: (next: ColorMode) => void;
   onSearchUsers: (query: string) => Promise<ActingUserOption[]>;
   onActingUserChange: (user: ActingUserOption | null) => void;
+  /**
+   * Given on a dashboard gadget's page: press the gadget's own refresh
+   * button or the dashboard's. forge-sim's dev server decides what Jira
+   * would do (reload the gadget, or send JIRA_DASHBOARD_GADGET_REFRESH).
+   */
+  onDashboardRefresh?: (origin: 'gadget' | 'dashboard') => void;
 }
 
 export function GearPopover({
@@ -84,6 +90,7 @@ export function GearPopover({
   onColorModeChange,
   onSearchUsers,
   onActingUserChange,
+  onDashboardRefresh,
 }: GearPopoverProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -399,6 +406,46 @@ export function GearPopover({
                   color: 'var(--ds-text, #172b4d)',
                 }}
               />
+            </div>
+          )}
+
+          {onDashboardRefresh && (
+            <div
+              data-forge-sim-dashboard-refresh
+              style={{
+                padding: '8px',
+                marginTop: '4px',
+                borderTop: '1px solid var(--ds-border, #f4f5f7)',
+              }}
+            >
+              <div style={{ color: 'var(--ds-text-subtle, #6b778c)', fontSize: '11px', marginBottom: '6px' }}>
+                Dashboard refresh
+              </div>
+              <div style={{ display: 'flex', gap: '6px' }}>
+                {(['gadget', 'dashboard'] as const).map((origin) => (
+                  <button
+                    key={origin}
+                    type="button"
+                    onClick={() => onDashboardRefresh(origin)}
+                    title={origin === 'gadget'
+                      ? "This gadget's refresh button"
+                      : "The dashboard's refresh button"}
+                    style={{
+                      flex: 1,
+                      padding: '4px 8px',
+                      border: '1px solid var(--ds-border, #dfe1e6)',
+                      borderRadius: '3px',
+                      background: 'var(--ds-background-neutral, #f4f5f7)',
+                      color: 'var(--ds-text, #172b4d)',
+                      fontSize: '12px',
+                      fontFamily: 'inherit',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {origin === 'gadget' ? 'Refresh gadget' : 'Refresh dashboard'}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 

@@ -4,16 +4,27 @@
  * Saves simulator state on shutdown and restores on startup.
  * State is stored in the app's .forge-sim/state/ directory:
  *   - entities.json     — KVS + Custom Entities + Secrets, with timestamps
- *   - object-store.json — Object Store objects (blobs base64-encoded)
+ *   - object-store.json — Object Store objects (blobs base64-encoded) and
+ *                         unexpired pre-signed URL tokens
+ *   - web-triggers.json — web trigger URL ids (the host derives from the app id)
  *   - sql.dump          — MySQL dump (hand-rolled via sql-dump.ts — pure JS, no binary needed)
  *
- * SQL restore uses mysql-memory-server's initSQLFilePath option so state
- * is loaded during MySQL boot — before app migrations run. The dump file
- * is wrapped with USE + foreign_key_checks to handle table dependencies.
+ * A save writes what the stores hold NOW, an empty store included: "Once
+ * stored, data will persist until deleted or updated by your app"
+ * (storage-reference/kvs), so a delete must survive a restart as surely as
+ * a write. A database with no tables removes the dump, since every table
+ * was dropped.
+ *
+ * SQL restore replays the dump statement by statement over a connection
+ * as the server starts (`SimulatedForgeSQL.restoreFromFile`), so a failing
+ * statement fails the boot with the statement and the database's error in
+ * hand instead of leaving a silently partial schema. loadState starts the
+ * SQL server when a dump exists, so the replay is done before deploy runs
+ * the app's migrations.
  *
  * Usage:
  *   await saveState(sim, stateDir);   // on shutdown
- *   await loadState(sim, stateDir);   // on startup (KVS+entities; SQL via initSQLFilePath)
+ *   await loadState(sim, stateDir);   // on startup, BEFORE deploy
  */
 
 import { readFile, access } from 'node:fs/promises';
@@ -24,8 +35,10 @@ import { dumpDatabase } from './sql-dump.js';
 
 const ENTITY_FILE = 'entities.json';
 const OBJECT_STORE_FILE = 'object-store.json';
+const WEB_TRIGGER_FILE = 'web-triggers.json';
 const SQL_FILE = 'sql.dump';
 const LOCK_FILE = 'dev.lock';
+const STATE_FILES = [ENTITY_FILE, OBJECT_STORE_FILE, WEB_TRIGGER_FILE, SQL_FILE];
 
 /**
  * State-writer lock.
@@ -130,35 +143,41 @@ export async function saveState(
   const kvsCount = dump.kvs?.length ?? 0;
   const entityCount = dump.entities?.length ?? 0;
   const secretCount = dump.secrets?.length ?? 0;
-  const total = kvsCount + entityCount + secretCount;
 
-  if (total > 0) {
-    try {
-      writeFileSync(join(stateDir, ENTITY_FILE), JSON.stringify(dump, null, 2));
-      if (verbose) {
-        const parts: string[] = [];
-        if (kvsCount > 0) parts.push(`${kvsCount} KVS`);
-        if (entityCount > 0) parts.push(`${entityCount} entities`);
-        if (secretCount > 0) parts.push(`${secretCount} secrets`);
-        console.log(`  💾 Saved ${parts.join(', ')}`);
-      }
-    } catch (err: any) {
-      console.error(`  ⚠️  Failed to save KVS state: ${err.message}`);
+  try {
+    writeFileSync(join(stateDir, ENTITY_FILE), JSON.stringify(dump, null, 2));
+    if (verbose) {
+      const parts: string[] = [];
+      if (kvsCount > 0) parts.push(`${kvsCount} KVS`);
+      if (entityCount > 0) parts.push(`${entityCount} entities`);
+      if (secretCount > 0) parts.push(`${secretCount} secrets`);
+      console.log(`  💾 Saved ${parts.length ? parts.join(', ') : 'KVS state (empty)'}`);
     }
+  } catch (err: any) {
+    console.error(`  ⚠️  Failed to save KVS state: ${err.message}`);
   }
 
   // ── Object Store ─────────────────────────────────────────────────────
   const osDump = sim.objectStore.dumpAll();
-  if (osDump.objects.length > 0) {
-    try {
-      writeFileSync(join(stateDir, OBJECT_STORE_FILE), JSON.stringify(osDump, null, 2));
-      if (verbose) console.log(`  💾 Saved ${osDump.objects.length} objects`);
-    } catch (err: any) {
-      console.error(`  ⚠️  Failed to save object store state: ${err.message}`);
-    }
+  try {
+    writeFileSync(join(stateDir, OBJECT_STORE_FILE), JSON.stringify(osDump, null, 2));
+    if (verbose && osDump.objects.length > 0) console.log(`  💾 Saved ${osDump.objects.length} objects`);
+  } catch (err: any) {
+    console.error(`  ⚠️  Failed to save object store state: ${err.message}`);
+  }
+
+  // ── Web trigger URLs ─────────────────────────────────────────────────
+  const wtDump = sim.webTriggerUrls.dumpAll();
+  try {
+    writeFileSync(join(stateDir, WEB_TRIGGER_FILE), JSON.stringify(wtDump, null, 2));
+    if (verbose && wtDump.urls.length > 0) console.log(`  💾 Saved ${wtDump.urls.length} web trigger URLs`);
+  } catch (err: any) {
+    console.error(`  ⚠️  Failed to save web trigger URLs: ${err.message}`);
   }
 
   // ── SQL ──────────────────────────────────────────────────────────────
+  // A database that never started this session was never touched: the
+  // dump on disk is still its state.
   const connConfig = sim.sql.getConnectionConfig();
   if (sim.sql.isRunning && connConfig) {
     try {
@@ -170,19 +189,12 @@ export async function saveState(
       });
 
       if (rawDump.trim().length > 0) {
-        // Wrap with USE database + foreign key safety for initSQLFilePath restore
-        const wrappedDump = [
-          `USE ${connConfig.database};`,
-          `SET foreign_key_checks = 0;`,
-          rawDump,
-          `SET foreign_key_checks = 1;`,
-        ].join('\n');
-
-        writeFileSync(join(stateDir, SQL_FILE), wrappedDump);
-        if (verbose) {
-          const tableCount = (rawDump.match(/CREATE TABLE/gi) || []).length;
-          console.log(`  💾 Saved SQL dump (${tableCount} tables)`);
-        }
+        writeFileSync(join(stateDir, SQL_FILE), rawDump);
+        if (verbose) console.log(`  💾 Saved SQL dump (${describeSqlObjects(rawDump)})`);
+      } else {
+        // Every table was dropped: a stale dump would bring them back.
+        rmSync(join(stateDir, SQL_FILE), { force: true });
+        if (verbose) console.log(`  💾 Saved SQL state (no tables)`);
       }
     } catch (err: any) {
       console.error(`  ⚠️  Failed to save SQL state: ${err.message}`);
@@ -191,9 +203,16 @@ export async function saveState(
 }
 
 /**
- * Restore simulator state from disk (KVS + entities + secrets).
- * SQL restore happens via initSQLFilePath — call getSQLDumpPath() and
- * pass it to sim.sql.setInitSQLFilePath() BEFORE sql.start().
+ * Restore simulator state from disk (KVS + entities + secrets, objects and
+ * pre-signed tokens, web trigger URL ids). Returns true when a state file
+ * was read, whether or not it held anything.
+ *
+ * Call it BEFORE deploy: a deploy fires the scheduled triggers, and on Forge
+ * those run against the installation's stored data, not an empty store.
+ * When a `sql.dump` exists the SQL server is started here and the dump
+ * replayed into it; a statement that fails throws a `SqlRestoreError`
+ * (the server is stopped again), so a boot never continues on a partial
+ * schema.
  */
 export async function loadState(sim: ForgeSimulator, stateDir: string): Promise<boolean> {
   let restored = false;
@@ -207,17 +226,14 @@ export async function loadState(sim: ForgeSimulator, stateDir: string): Promise<
     const kvsCount = dump.kvs?.length ?? 0;
     const entityCount = dump.entities?.length ?? 0;
     const secretCount = dump.secrets?.length ?? 0;
-    const total = kvsCount + entityCount + secretCount;
 
-    if (total > 0) {
-      sim.kvs.restoreAll(dump);
-      const parts: string[] = [];
-      if (kvsCount > 0) parts.push(`${kvsCount} KVS`);
-      if (entityCount > 0) parts.push(`${entityCount} entities`);
-      if (secretCount > 0) parts.push(`${secretCount} secrets`);
-      console.log(`  📂 Restored ${parts.join(', ')}`);
-      restored = true;
-    }
+    sim.kvs.restoreAll(dump);
+    restored = true;
+    const parts: string[] = [];
+    if (kvsCount > 0) parts.push(`${kvsCount} KVS`);
+    if (entityCount > 0) parts.push(`${entityCount} entities`);
+    if (secretCount > 0) parts.push(`${secretCount} secrets`);
+    if (parts.length > 0) console.log(`  📂 Restored ${parts.join(', ')}`);
   } catch {
     // No entities.json — fresh install, nothing to restore.
   }
@@ -228,23 +244,62 @@ export async function loadState(sim: ForgeSimulator, stateDir: string): Promise<
     await access(osPath);
     const raw = await readFile(osPath, 'utf-8');
     const dump = JSON.parse(raw);
-    if (dump.objects?.length > 0) {
-      sim.objectStore.restoreAll(dump);
-      console.log(`  📂 Restored ${dump.objects.length} objects`);
-      restored = true;
-    }
+    sim.objectStore.restoreAll(dump);
+    restored = true;
+    if (dump.objects?.length > 0) console.log(`  📂 Restored ${dump.objects.length} objects`);
   } catch {
     // No object-store.json — nothing to restore.
   }
 
-  // SQL restore is handled via initSQLFilePath — already configured
-  // before deploy in dev-command.ts (step 4a). No action needed here.
+  // ── Web trigger URLs (web-triggers.json) ─────────────────────────────
+  const wtPath = join(stateDir, WEB_TRIGGER_FILE);
+  try {
+    await access(wtPath);
+    const raw = await readFile(wtPath, 'utf-8');
+    const dump = JSON.parse(raw);
+    sim.webTriggerUrls.restoreAll(dump);
+    restored = true;
+    if (dump.urls?.length > 0) console.log(`  📂 Restored ${dump.urls.length} web trigger URLs`);
+  } catch {
+    // No web-triggers.json — nothing to restore.
+  }
+
+  // ── SQL (sql.dump) ───────────────────────────────────────────────────
+  const sqlPath = await getSQLDumpPath(stateDir);
+  if (sqlPath) {
+    sim.sql.setInitSQLFilePath(sqlPath);
+    await sim.sql.start();
+    restored = true;
+    const summary = sim.sql.restored;
+    if (summary) {
+      const parts = [`${summary.tables} table${summary.tables === 1 ? '' : 's'}`];
+      if (summary.views > 0) parts.push(`${summary.views} view${summary.views === 1 ? '' : 's'}`);
+      console.log(`  📂 Restored SQL state (${parts.join(', ')})`);
+    }
+  }
 
   return restored;
 }
 
+function describeSqlObjects(dump: string): string {
+  const tables = (dump.match(/^CREATE TABLE\b/gim) || []).length;
+  const views = (dump.match(/^CREATE\b.*\bVIEW\b/gim) || []).length;
+  const parts = [`${tables} table${tables === 1 ? '' : 's'}`];
+  if (views > 0) parts.push(`${views} view${views === 1 ? '' : 's'}`);
+  return parts.join(', ');
+}
+
 /**
- * Get the SQL dump file path if it exists (for initSQLFilePath).
+ * Remove every persisted state file (`forge-sim dev --clean`). The whole
+ * directory goes, so nothing from before the clean can come back on a
+ * later boot; the writer lock is re-claimed by the caller afterwards.
+ */
+export function clearState(stateDir: string): void {
+  rmSync(stateDir, { recursive: true, force: true });
+}
+
+/**
+ * Get the SQL dump file path if it exists.
  */
 export async function getSQLDumpPath(stateDir: string): Promise<string | undefined> {
   const sqlPath = join(stateDir, SQL_FILE);
@@ -260,7 +315,7 @@ export async function getSQLDumpPath(stateDir: string): Promise<string | undefin
  * Check if persisted state exists.
  */
 export async function hasPersistedState(stateDir: string): Promise<boolean> {
-  for (const file of [ENTITY_FILE, SQL_FILE]) {
+  for (const file of STATE_FILES) {
     try {
       await access(join(stateDir, file));
       return true;

@@ -8,13 +8,28 @@
  * This is the "deploy to sim" equivalent — one call, zero app modifications.
  */
 
-import { resolve, join, dirname } from 'node:path';
-import { access, mkdir, writeFile, readdir, unlink, stat } from 'node:fs/promises';
+import { setSimulator } from './shims/globals.js';
+import { resolve, join, dirname, sep as pathSep, relative } from 'node:path';
+import { access, mkdir, writeFile, readFile, readdir, unlink, stat, rm } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
-import { parseManifest, type ParsedManifest, type ManifestFunction } from './manifest.js';
+import { interceptCjsForgeRequires } from './loader/cjs-interception.js';
+import { bundleEntries, importEntry, unsimulatedForgeImports, bundledResolverDefinitions, type BundleResult, FRONTEND_ONLY_PACKAGES } from './bundler.js';
+import { parseManifest, type ParsedManifest, type ManifestFunction, type ManifestResource, type ManifestUIModule } from './manifest.js';
 import { validateManifestFile, printManifestWarnings } from './manifest-validation.js';
+import { entryPointLabel } from './module-types/index.js';
+import {
+  buildI18nBundle,
+  findAuthoredLocalesDirs,
+  translationsManifestSnippet,
+  I18nBundleError,
+  I18N_BUNDLE_FOLDER_NAME,
+  type I18nBundle,
+} from './i18n-bundle.js';
+import { checkAppForgeVersions, readAppForgeDeps } from './forge-package-versions.js';
 import type { ForgeSimulator } from './simulator.js';
+import { callDispatch, type ResolverDispatch } from './resolver.js';
 import type { TypeCheckError } from './type-checker.js';
 
 /** Per-app cache dir for esbuild deploy bundles. Convention follows fit-keys/
@@ -45,61 +60,6 @@ export function deployBundleDir(appDir: string): string {
  */
 export { _resetPrintedManifestWarnings } from './manifest-validation.js';
 
-/**
- * Clear the `@forge/sql` migrationRunner singleton before re-importing app code.
- *
- * `@forge/sql`'s `migrationRunner` is a process-level module singleton, and its
- * `enqueue(name, ddl)` dedups by name: a second `enqueue('v001', <newDDL>)` is
- * IGNORED and the ORIGINAL ddl is retained. Real Forge runs every invocation in
- * a fresh process, so the singleton is always empty at enqueue time and edited
- * migration DDL applies. forge-sim's long-lived process accumulates the stale
- * registry instead: edit a migration's DDL, redeploy, and the app's top-level
- * `enqueue` silently keeps the old DDL, so the new schema never lands. Killing
- * the daemon only "fixed" it because a fresh process gets a fresh singleton.
- *
- * We resolve `@forge/sql` from the APP's own directory (not forge-sim's) so we
- * clear the exact module instance the app bundle touches at runtime. The two
- * share Node's CommonJS require.cache (keyed by absolute path) regardless of
- * which node_modules the package resolves from, so this reaches a real user
- * app's own copy, not just the shared-node_modules case. Only acts when the app
- * has already loaded `@forge/sql` in this process (i.e. a prior deploy); a cold
- * first deploy has an empty registry and nothing to clear. Apps that don't
- * depend on `@forge/sql` are a silent no-op.
- *
- * Effect: restores cold-process parity AND enables a local-first workflow win.
- * Iterate a migration's DDL in place and redeploy until it lands correctly,
- * without bumping version numbers (you never ship to the cloud from here).
- * Called at the top of deploy(), before any app top-level code (where `enqueue`
- * runs) is imported.
- */
-function clearMigrationRegistry(appDir: string): void {
-  let appRequire: ReturnType<typeof createRequire>;
-  try {
-    appRequire = createRequire(join(appDir, '<forge-sim>'));
-  } catch {
-    return;
-  }
-  // Cover both import styles: the documented root export and the deep subpath.
-  // Both point at the same singleton (root re-exports migration's), so clearing
-  // via whichever is cached reaches the same live array.
-  for (const spec of ['@forge/sql', '@forge/sql/out/migration']) {
-    let resolved: string;
-    try {
-      resolved = appRequire.resolve(spec);
-    } catch {
-      continue; // app doesn't depend on @forge/sql (or this subpath)
-    }
-    const cached = appRequire.cache?.[resolved];
-    if (!cached) continue; // not loaded yet — registry is empty, nothing stale
-    try {
-      const runner: any = (cached.exports as any)?.migrationRunner;
-      const enqueued = runner?.getEnqueued?.();
-      if (Array.isArray(enqueued)) enqueued.length = 0;
-    } catch {
-      // Unexpected @forge/sql shape (version drift) — never break deploy over it.
-    }
-  }
-}
 
 /** Only bundles at least this old are swept. Two simulators can deploy the
  *  same app dir concurrently (vitest runs test files in parallel workers, and
@@ -121,12 +81,18 @@ export async function sweepStaleBundles(dir: string): Promise<void> {
     const cutoff = Date.now() - BUNDLE_SWEEP_MIN_AGE_MS;
     await Promise.all(
       names
-        .filter((n) => n.startsWith('deploy-') && n.endsWith('.mjs'))
+        // Per-deploy output directories, per-render directories that an
+        // interrupted render left behind (a completed render removes its own),
+        // and the single-file bundles of older versions. The `cache/` entry is
+        // the content-keyed bundle cache and is never swept here.
+        .filter((n) => n.startsWith('deploy-') || n.startsWith('render-'))
         .map(async (n) => {
           const path = join(dir, n);
           try {
-            const { mtimeMs } = await stat(path);
-            if (mtimeMs < cutoff) await unlink(path);
+            const s = await stat(path);
+            if (s.mtimeMs >= cutoff) return;
+            if (s.isDirectory()) await rm(path, { recursive: true, force: true });
+            else await unlink(path);
           } catch {
             // Already gone or unreadable — either way, not our problem.
           }
@@ -138,67 +104,73 @@ export async function sweepStaleBundles(dir: string): Promise<void> {
 }
 
 /**
- * Bundle a handler entry-point and all its relative-import dependencies into
- * a single ESM source file, returning a `file://` URL ready for `import()`.
+ * Bundle every handler file of a deploy in ONE esbuild build, every dependency
+ * inlined, ONE OUTPUT PER FILE (src/bundler.ts), into a fresh per-deploy
+ * directory under `<appDir>/.forge-sim/bundles/`.
  *
- * Why: Node's ESM dynamic-import cache is keyed on the full specifier URL.
- * Appending `?t=Date.now()` to the entry-point busts the entry's cache, but
- * NOT its transitive imports — those resolve to plain URLs with no query and
- * stay cached forever across redeploys. The agent's iterate loop sees old
- * code after editing any transitive handler file (F3 from skill run #6).
+ * One output per file is Forge's shape: @forge/bundler makes one entry per
+ * distinct handler module and splits nothing, and the runtime wrapper loads
+ * one file per invocation. So a module shared between handler files —
+ * `@forge/*` included — is one instance PER FILE: `@forge/sql`'s
+ * migrationRunner enqueued in one handler file is not the runner another
+ * file runs, exactly as on Forge.
  *
- * The fix: esbuild bundles the entry plus every relative-import descendant
- * into one source. The bundle is written to `<appDir>/.forge-sim/bundles/`
- * with a per-deploy random filename, so the resulting URL is a brand-new
- * module specifier on every deploy. Bare-specifier imports (`@forge/*`,
- * react, axios, …) stay external — they're resolved by Node's loader
- * (which our hooks intercept for @forge/*) walking up from the bundle file
- * to the app's `node_modules`. The @forge/* shim interception still fires.
+ * A fresh directory per deploy is what makes a redeploy a real re-evaluation:
+ * the URL is one neither Node's ESM cache nor vite-node's path cache has
+ * seen. It is also what retires the old `clearMigrationRegistry` reach into
+ * the app's `@forge/sql` copy — a fresh bundle has a fresh singleton, which is
+ * the cold-process parity the clear was imitating.
  *
- * Works in both regular Node (MCP mode) and vitest (vite-node) because each
- * deploy writes a new file with a new URL — neither cache has seen it before.
- *
- * Why not `data:` URLs (the initial attempt): Node can't resolve bare
- * specifiers from a data: URL — no parent path means no node_modules walk.
- * A file URL inside the app dir gives bare imports a natural resolution root.
- *
- * Sourcemap is inline so stack traces still point back at user source.
+ * Why not `data:` URLs (the original attempt): no parent path, so no
+ * resolution root for anything left external (node builtins).
  */
-export async function bundleHandlerToFileUrl(entryPath: string, appDir: string): Promise<string> {
-  const esbuild = await import('esbuild');
-  const result = await esbuild.build({
-    entryPoints: [entryPath],
-    bundle: true,
-    format: 'esm',
-    target: 'node22',
-    platform: 'node',
-    write: false,
-    sourcemap: 'inline',
-    absWorkingDir: dirname(entryPath),
-    plugins: [
-      {
-        name: 'forge-sim-bare-externals',
-        setup(build) {
-          // Mark every non-relative, non-absolute specifier as external — they
-          // get resolved by Node's loader (which our hooks intercept for @forge/*).
-          // Keeps node_modules out of the bundle (faster + avoids bundling native
-          // addons) and preserves the @forge/* shim interception path.
-          build.onResolve({ filter: /^[^./]/ }, () => ({ external: true }));
-        },
-      },
-    ],
-  });
-  const code = result.outputFiles[0].text;
-
-  const cacheDir = deployBundleDir(appDir);
-  await mkdir(cacheDir, { recursive: true });
-  // Per-deploy random filename — what makes the resulting URL unique and
-  // therefore bypasses both Node's ESM cache and vite-node's path-based cache.
-  const fileName = `deploy-${Date.now()}-${Math.random().toString(36).slice(2)}.mjs`;
-  const outPath = join(cacheDir, fileName);
-  await writeFile(outPath, code, 'utf-8');
-  return pathToFileURL(outPath).href;
+export async function bundleHandlers(entryPaths: string[], appDir: string): Promise<BundleResult> {
+  const outDir = join(deployBundleDir(appDir), `deploy-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  return bundleEntries({ appDir, entryPoints: entryPaths, platform: 'node', outDir });
 }
+
+/** What esbuild refused, grouped by source file, for per-function error reports. */
+interface BuildFailure {
+  /** Absolute source file → that file's messages (`line:col: text`). */
+  byFile: Map<string, string[]>;
+  /** Every message, one per line, for functions in files without their own. */
+  summary: string;
+}
+
+/**
+ * esbuild rejects a build with a BuildFailure whose `errors[]` carry a
+ * `location.file` relative to the app dir (esbuild's Message type); anything
+ * else (a plugin throw, a crash) has only a message.
+ */
+function describeBuildFailure(err: unknown, absDir: string): BuildFailure {
+  const byFile = new Map<string, string[]>();
+  const lines: string[] = [];
+  const messages = (err as { errors?: Array<{ text: string; location?: { file?: string; line?: number; column?: number } | null }> })?.errors;
+  if (Array.isArray(messages) && messages.length > 0) {
+    for (const m of messages) {
+      const loc = m.location;
+      const where = loc?.file ? `${loc.file}:${loc.line ?? 0}:${loc.column ?? 0}: ` : '';
+      // esbuild's own advice ("mark it as external … or surround it with
+      // try/catch") does not apply: on Forge the dependency simply has to be
+      // installed, and the app's own node_modules chain is the only place
+      // forge-sim looks.
+      const unresolved = /^Could not resolve "([^"]+)"/.exec(m.text)?.[1];
+      const text = unresolved
+        ? `Could not resolve "${unresolved}": the app must declare and install it (npm install). ` +
+          `forge deploy fails the same way, and forge-sim resolves only from the app's own node_modules chain.`
+        : m.text;
+      lines.push(`${where}${text}`);
+      if (loc?.file) {
+        const abs = resolve(absDir, loc.file);
+        byFile.set(abs, [...(byFile.get(abs) ?? []), `${loc.line ?? 0}:${loc.column ?? 0}: ${text}`]);
+      }
+    }
+  } else {
+    lines.push(err instanceof Error ? err.message : String(err));
+  }
+  return { byFile, summary: lines.join('\n') };
+}
+
 // Bridge is now managed by sim.ui — no direct bridge imports needed here
 
 /** Summary entry for a trigger, matching the MCP `forge_deploy` response shape. */
@@ -280,6 +252,17 @@ export interface DeployOptions {
    * and what tests that deliberately deploy broken apps should pass.
    */
   throwOnError?: boolean;
+  /**
+   * Reset the simulator before wiring this deploy, AFTER its build succeeded
+   * (default: false). `forge deploy` uploads nothing when the bundle fails,
+   * so the version already deployed keeps running; a surface that reset
+   * before building left an empty simulator behind every failed redeploy
+   * ("No resolver defined … Available: none"). MCP and the daemon pass this
+   * instead of calling `sim.reset()` themselves.
+   */
+  reset?: boolean;
+  /** Runs right after the reset that `reset: true` performs (the daemon re-applies its mocks file here). */
+  afterReset?: () => void | Promise<void>;
   /**
    * Run TypeScript type checking as part of the deploy (default: false).
    *
@@ -385,15 +368,21 @@ export interface DeployResult {
    * `undefined` = type checking didn't run; `[]` = ran and found nothing.
    */
   typeErrors?: TypeCheckError[];
+  /**
+   * The esbuild build this deploy ran (default packaging only; manual
+   * packaging imports the shipped files as-is). `cached` is true when the
+   * content-keyed bundle cache answered instead of a fresh build.
+   */
+  bundle?: { cached: boolean; inlinedForgePackages: string[] };
 }
 
 /**
  * Resolve a Forge handler string like "index.handler" to a file path and export name.
- * 
+ *
  * Convention: "file.exportName" → src/file.{js,ts,mjs} → import { exportName }
  * Supports nested: "resolvers/issue.handler" → src/resolvers/issue.{js,ts,mjs}
  */
-function parseHandlerString(handler: string): { fileStem: string; exportName: string } {
+export function parseHandlerString(handler: string): { fileStem: string; exportName: string } {
   const lastDot = handler.lastIndexOf('.');
   if (lastDot === -1) {
     return { fileStem: handler, exportName: 'default' };
@@ -406,10 +395,77 @@ function parseHandlerString(handler: string): { fileStem: string; exportName: st
 
 const FILE_EXTENSIONS = ['.js', '.ts', '.tsx', '.jsx', '.mjs', '.cjs'];
 
+// Manual packaging ships built output that the Forge runtime loads as-is,
+// and the packaging standard allows "<path>.js (or the same path with a
+// different extension that Node.js can load)". So: .js and .cjs, plus .ts —
+// Node 22.18+ strips types natively, so it IS loadable, but it draws a
+// parity warning at deploy (the Forge runtime's exact Node is not ours and
+// shipping source is almost never intended). Deliberately NOT .tsx/.jsx:
+// Node cannot load JSX, so a handler that resolved to one here (the sim's
+// loader hooks transpile them) would be found by forge-sim and crash on
+// Forge — the inverse parity violation. Deliberately NOT .mjs either:
+// upstream lint's handler extension set is (tsx|jsx|ts|js|cjs) and lint
+// gates real deploys — resolving .mjs here while the validator rejects it
+// produced contradictory errors (adversarial finding #6). The standard
+// requires CommonJS handlers regardless (see nearestPackageType below).
+const MANUAL_FILE_EXTENSIONS = ['.js', '.cjs', '.ts'];
+
 /**
- * Find the actual file for a handler stem, checking src/ with various extensions.
+ * Does Node load this `.js` file as an ES module? Mirrors Node's own rule:
+ * the nearest package.json's "type" field. Used only under manual
+ * packaging, where files ship as-is and the Forge packaging standard
+ * requires CommonJS handlers ("a CommonJS module file <path>.js" —
+ * manifest-reference/packaging/standard/); Forge's runtime loader
+ * require()s the file. The sim's import() loads ESM just as happily, so
+ * without this check an ESM backend passes here while being off-standard
+ * in production — the inverse parity violation.
  */
-async function resolveHandlerFile(appDir: string, fileStem: string): Promise<string | null> {
+async function nearestPackageType(filePath: string): Promise<string | undefined> {
+  let dir = dirname(filePath);
+  for (;;) {
+    try {
+      const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf-8'));
+      return typeof pkg.type === 'string' ? pkg.type : undefined;
+    } catch { /* no package.json at this level */ }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+export interface HandlerResolutionOptions {
+  /** Directory handlers resolve from, relative to the app root (ParsedManifest.handlersDirectory). */
+  handlersDirectory?: string;
+  /** True when app.package.bundler is manual@2026 — resolution is confined to handlersDirectory. */
+  manualPackaging?: boolean;
+}
+
+/**
+ * Find the actual file for a handler stem.
+ *
+ * Default packaging: appDir-relative first ("src/resolver" written out in the
+ * handler), then under src/. Manual packaging: ONLY inside the package path —
+ * per the packaging standard, the packaged directory must contain every
+ * handler, so an app-root fallback would load files real Forge never uploads.
+ */
+export async function resolveHandlerFile(
+  appDir: string,
+  fileStem: string,
+  options: HandlerResolutionOptions = {},
+): Promise<string | null> {
+  const { handlersDirectory = 'src', manualPackaging = false } = options;
+
+  if (manualPackaging) {
+    for (const ext of MANUAL_FILE_EXTENSIONS) {
+      const candidate = resolve(appDir, handlersDirectory, fileStem + ext);
+      try {
+        await access(candidate);
+        return candidate;
+      } catch {}
+    }
+    return null;
+  }
+
   // Try appDir-relative first (handles "src/resolver" → appDir/src/resolver.ts)
   for (const ext of FILE_EXTENSIONS) {
     const candidate = resolve(appDir, fileStem + ext);
@@ -421,7 +477,7 @@ async function resolveHandlerFile(appDir: string, fileStem: string): Promise<str
 
   // Fallback: try under src/ (handles "resolver" → appDir/src/resolver.ts)
   for (const ext of FILE_EXTENSIONS) {
-    const candidate = resolve(appDir, 'src', fileStem + ext);
+    const candidate = resolve(appDir, handlersDirectory, fileStem + ext);
     try {
       await access(candidate);
       return candidate;
@@ -429,6 +485,47 @@ async function resolveHandlerFile(appDir: string, fileStem: string): Promise<str
   }
 
   return null;
+}
+
+/**
+ * Drop every CommonJS module cached from inside `dir`.
+ *
+ * A deploy calls this for the directories whose modules it loaded last time,
+ * so a redeploy runs fresh code and the old module graph is released:
+ *
+ *   - `<app>/.forge-sim/bundles/`, where the previous deploy's `bundle.cjs`
+ *     lives (importEntry in src/bundler.ts loads it through `require`);
+ *   - `app.package.path` of a manual-packaged app. Its handlers are imported
+ *     without bundling, so the `?forge-sim-deploy=` query only cache-busts
+ *     the ESM wrapper of the entry file: a CJS handler and what it requires
+ *     live in the shared require cache and would be served stale. (Native
+ *     ESM files inside the package dir have no clearable cache, a limitation
+ *     the manual-packaging docs describe.)
+ *
+ * Never the app directory as a whole. In a real project that holds
+ * `node_modules`, and with it whatever the process already loaded from
+ * there: a test file's React, for one. Evict that and the next
+ * `require('react')` builds a second React while the ES module loader keeps
+ * the first, so a render fails with "Cannot read properties of null (reading
+ * 'useState')".
+ */
+export function clearRequireCacheUnder(dir: string): void {
+  const require = createRequire(import.meta.url);
+  // require.cache keys are realpaths (Node resolves symlinks for CJS cache
+  // identity), so match against both the given dir and its realpath — on
+  // macOS, tmpdir() hands out /var/... while the cache holds /private/var/...
+  const prefixes = new Set([dir]);
+  try {
+    prefixes.add(realpathSync(dir));
+  } catch {}
+  for (const key of Object.keys(require.cache)) {
+    for (const p of prefixes) {
+      if (key.startsWith(p.endsWith(pathSep) ? p : p + pathSep)) {
+        delete require.cache[key];
+        break;
+      }
+    }
+  }
 }
 
 /**
@@ -466,6 +563,236 @@ export async function resolveResourceFile(appDir: string, resourcePath: string):
 }
 
 /**
+ * Does this exported handler look like real @forge/resolver's
+ * `getDefinitions()` dispatch function?
+ *
+ * The fallback for code forge-sim did not bundle (manual packaging, where
+ * the app's own bundler inlined the package): a closure the bundler built
+ * carries its definition keys (`bundledResolverDefinitions`), one it did not
+ * is recognised by its signature alone:
+ *
+ *   async ({ call: { functionKey, payload }, context }, backendRuntimePayload)
+ *
+ * Detection is by source inspection, never by probing: calling the function
+ * to see what happens would execute the app's own resolver code and cause
+ * real side effects (writes, fetches) at deploy time.
+ *
+ * Real Forge supports inlined @forge/resolver, so failing to spot this is a
+ * parity violation: the app deploys clean and every invoke 404s.
+ */
+export function detectResolverDispatch(handler: Function): boolean {
+  // Arity 2 (the dispatch closure's own shape) plus both destructured names.
+  // A hand-written `(req) => ...` resolver has arity 1 and fails fast here.
+  if (handler.length !== 2) return false;
+  const src = handler.toString();
+  return src.includes('functionKey') && src.includes('call');
+}
+
+// ── UI resource entry resolution (manual packaging + entry maps, #40) ─────
+
+export interface ResolvedUiResource {
+  /**
+   * 'uikit-source'    — a source file; consumers compile/import it as today.
+   * 'uikit-prebuilt'  — manual packaging + render:native; `filePath` is the
+   *                     built ESM entry script extracted from the entry HTML.
+   * 'customui'        — a static directory; `entryHtml` names the page to
+   *                     serve (index.html unless a multi-entry map says else).
+   */
+  kind: 'uikit-source' | 'uikit-prebuilt' | 'customui';
+  /** Absolute path: entry file for uikit kinds, resource directory for customui. */
+  filePath: string;
+  /**
+   * uikit-prebuilt only: ALL module scripts from the entry HTML in document
+   * order (absolute paths; `filePath` is the last of them). Multi-entry
+   * bundlers (Parcel) list shared bundles before the entry bundle, and a
+   * browser executes every module script in order — consumers must import
+   * them all, not just one.
+   */
+  filePaths?: string[];
+  /** Custom UI only: HTML filename (relative to the dir) to serve as the page. */
+  entryHtml?: string;
+  /**
+   * uikit-prebuilt only: the resource directory the scripts live in. Headless
+   * render copies the whole .js graph from here per render (chunks are
+   * imported relative to the entry, so the entry alone is not enough).
+   */
+  resourceDir?: string;
+}
+
+// Tag-level parsing instead of one mega-regex: Parcel's production optimizer
+// emits UNQUOTED attribute values (<script src=app.js type=module>), which a
+// quotes-required src matcher classifies as "no script" (adversarial B1).
+const SCRIPT_TAG_RE = /<script\b[^>]*>/gi;
+const SRC_ATTR_RE = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/i;
+const MODULE_TYPE_RE = /\btype\s*=\s*(?:"module"|'module'|module(?=[\s/>]|$))/i;
+
+/**
+ * Extract the app script srcs from a manual-packaged UI Kit entry HTML, in
+ * document order.
+ *
+ * A browser executes EVERY `type="module"` script in order, and multi-entry
+ * builds (Parcel) rely on that: the shared bundle is listed before the entry
+ * bundle, and importing only one of them renders nothing with zero
+ * diagnostic (adversarial B2 — an earlier version picked a single "best"
+ * script). So: all module scripts, in order. When module scripts exist,
+ * plain scripts beside them (analytics, polyfills) are skipped — they don't
+ * mount the app (adversarial finding #2). When NO module script exists the
+ * page is a classic-script build — Forge's own `@forge/bundler` emits
+ * `<script defer>` via HtmlWebpackPlugin — and a browser runs every classic
+ * script in order too, so all of them are returned. webpack/Rspack
+ * `splitChunks` pages list the shared chunk first and the entry last;
+ * evaluating only the first (the previous fallback) ran the shared chunk and
+ * never the entry, rendering "(no doc)" with no diagnostic (bundler-matrix
+ * lab).
+ *
+ * Absolute srcs (`/assets/app.js` — Vite's default without `base: './'`)
+ * draw a parity warning: forge-sim can resolve them against the resource
+ * dir, but real Forge serves resources from a nested CDN path where absolute
+ * URLs 404 (packaging standard: "asset paths relative to the resource
+ * root"). Warn-not-throw: real Forge fails at runtime, not deploy.
+ */
+export function extractEntryScripts(
+  html: string,
+  warnContext?: string,
+): string[] {
+  const scripts: { src: string; isModule: boolean }[] = [];
+  for (const [tag] of html.matchAll(SCRIPT_TAG_RE)) {
+    const m = SRC_ATTR_RE.exec(tag);
+    const src = m?.[1] ?? m?.[2] ?? m?.[3];
+    if (src) scripts.push({ src, isModule: MODULE_TYPE_RE.test(tag) });
+  }
+  if (scripts.length === 0) return [];
+
+  const moduleScripts = scripts.filter((s) => s.isModule);
+  const chosen = moduleScripts.length > 0 ? moduleScripts : scripts;
+
+  if (warnContext) {
+    const absolute = chosen.find((s) => s.src.startsWith('/'));
+    if (absolute) {
+      warnEntryScriptOnce(
+        `${warnContext}: entry script src "${absolute.src}" is ABSOLUTE. forge-sim resolves it against ` +
+        `the resource directory, but real Forge serves resources from a nested path where ` +
+        `absolute URLs 404 — the page will load blank in production. Use relative paths ` +
+        `(Vite: set \`base: './'\` in the build config, per the Forge packaging docs).`
+      );
+    }
+    if (moduleScripts.length === 0) {
+      warnEntryScriptOnce(
+        `${warnContext}: no <script type="module"> found; evaluating ${scripts.length} classic ` +
+        `script${scripts.length === 1 ? '' : 's'} in document order (${scripts.map((s) => `"${s.src}"`).join(', ')}). ` +
+        `UI Kit entry HTML should load the built bundle with a module script (the packaging standard's shape).`
+      );
+    }
+  }
+
+  // './index.js' → 'index.js'; '/assets/x.js' → 'assets/x.js'
+  return chosen.map((s) => s.src.replace(/^(\.\/|\/)/, ''));
+}
+
+/**
+ * Single-script convenience over extractEntryScripts: the app ENTRY script —
+ * the LAST module script in document order (multi-entry builds list shared
+ * bundles first, entry last). Null when the HTML has no script src at all.
+ */
+export function extractEntryScript(
+  html: string,
+  warnContext?: string,
+): string | null {
+  const scripts = extractEntryScripts(html, warnContext);
+  return scripts.length > 0 ? scripts[scripts.length - 1] : null;
+}
+
+// One warning per distinct message per process — entry HTML is re-read on
+// every render/detect pass and would otherwise spam.
+const warnedEntryScripts = new Set<string>();
+function warnEntryScriptOnce(message: string): void {
+  if (warnedEntryScripts.has(message)) return;
+  warnedEntryScripts.add(message);
+  console.warn(`[forge-sim] ⚠️ ${message}`);
+}
+
+/**
+ * Resolve a UI module's resource reference to a concrete entry, covering all
+ * four manifest shapes with ONE code path shared by headless render
+ * (simulator-ui) and the dev server (detectModuleType):
+ *
+ *   1. plain resource, source file          → uikit-source / customui (sniffed by caller)
+ *   2. plain resource, dir with index.html  → customui
+ *   3. entry map without manual packaging   → entry value is a SOURCE file in the dir
+ *   4. bundler: manual@2026                 → entry value (or index.html) is an HTML
+ *      page; UI Kit vs Custom UI comes from the module's `render: native` flag
+ *      (the manifest contract — prebuilt bundles can't be sniffed).
+ */
+export async function resolveUiResourceEntry(
+  appDir: string,
+  resource: ManifestResource,
+  uiModule: Pick<ManifestUIModule, 'key' | 'entryKey'> & { render?: string },
+): Promise<ResolvedUiResource | null> {
+  const resourceDir = resolve(appDir, resource.path);
+
+  if (resource.bundler === 'manual@2026') {
+    const entryHtml = uiModule.entryKey
+      ? resource.entry?.[uiModule.entryKey]
+      : 'index.html';
+    if (!entryHtml) {
+      throw new Error(
+        `Module "${uiModule.key}" references entry "${uiModule.entryKey}" but resource ` +
+        `"${resource.key}" does not define it. Declared entries: ` +
+        `${Object.keys(resource.entry ?? {}).join(', ') || '(none)'}.`
+      );
+    }
+    const htmlPath = join(resourceDir, entryHtml);
+    try {
+      await access(htmlPath);
+    } catch {
+      throw new Error(
+        `Manual-packaged resource "${resource.key}": entry file "${entryHtml}" not found in ` +
+        `${resource.path}/. Run your frontend build so the compiled output exists there.`
+      );
+    }
+
+    // render: native marks UI Kit (UIKit-2 manifest contract); everything
+    // else is Custom UI and serves the directory as static pages.
+    if (uiModule.render !== 'native') {
+      return { kind: 'customui', filePath: resourceDir, entryHtml };
+    }
+
+    const html = await readFile(htmlPath, 'utf-8');
+    const scripts = extractEntryScripts(html, `resource "${resource.key}" (${entryHtml})`);
+    if (scripts.length === 0) {
+      throw new Error(
+        `Manual-packaged UI Kit entry "${entryHtml}" in resource "${resource.key}" has no ` +
+        `<script src> — per the packaging standard it must reference the built JS with a ` +
+        `relative script tag.`
+      );
+    }
+    const filePaths = scripts.map((s) => join(resourceDir, s));
+    return { kind: 'uikit-prebuilt', filePath: filePaths[filePaths.length - 1], filePaths, resourceDir };
+  }
+
+  // Multi-entry WITHOUT manual packaging: entry values are source files
+  // directly inside the resource path (the CLI bundles them in real Forge).
+  if (uiModule.entryKey) {
+    const entryFile = resource.entry?.[uiModule.entryKey];
+    if (!entryFile) {
+      throw new Error(
+        `Module "${uiModule.key}" references entry "${uiModule.entryKey}" but resource ` +
+        `"${resource.key}" does not define it. Declared entries: ` +
+        `${Object.keys(resource.entry ?? {}).join(', ') || '(none)'}.`
+      );
+    }
+    const filePath = await resolveResourceFile(appDir, join(resource.path, entryFile));
+    if (!filePath) return null;
+    return { kind: 'uikit-source', filePath };
+  }
+
+  // Plain resource — existing semantics, shape sniffing stays with the caller.
+  const filePath = await resolveResourceFile(appDir, resource.path);
+  if (!filePath) return null;
+  return { kind: 'uikit-source', filePath };
+}
+
+/**
  * Adapt a v1 (@forge/events 1.x) consumer resolver-method handler to the
  * queue's (event, context) calling convention.
  *
@@ -494,6 +821,28 @@ export function wrapV1ConsumerHandler(
  * 2. For each function in the manifest, resolves the handler file and imports it
  * 3. Wires up resolvers, consumers, and triggers on the simulator
  */
+/** App dirs already warned about a hand-written `__LOCALES__` (once per process; dev redeploys on every save). */
+const warnedAuthoredLocales = new Set<string>();
+
+/**
+ * A `__LOCALES__` directory written by hand is build output Forge never
+ * reads: the CLI generates the folder from `translations:` and ships that.
+ * The sim does the same, so the authored copy is ignored — say so once,
+ * with the section that would make the locales ship.
+ */
+function warnAboutAuthoredLocales(absDir: string): void {
+  const found = findAuthoredLocalesDirs(absDir);
+  if (found.length === 0 || warnedAuthoredLocales.has(absDir)) return;
+  warnedAuthoredLocales.add(absDir);
+  console.warn(
+    `[forge-sim] Warning: ${found.join(' and ')} ignored. \`${I18N_BUNDLE_FOLDER_NAME}\` is build output: ` +
+    `forge deploy generates it from the manifest's translations: section and never reads a hand-written one, ` +
+    `so neither does forge-sim. Move the locale files out (e.g. locales/<locale>.json) and declare them:\n` +
+    `${translationsManifestSnippet()}\n` +
+    `See https://developer.atlassian.com/platform/forge/manifest-reference/translations/`,
+  );
+}
+
 export async function deploy(sim: ForgeSimulator, appDir: string, options: DeployOptions = {}): Promise<DeployResult> {
   const absDir = resolve(appDir);
   const manifestPath = join(absDir, 'manifest.yml');
@@ -507,11 +856,120 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // real Forge rejects must not deploy here. Core parity principle.
   manifest.warnings.push(...(await validateManifestFile(manifestPath)));
 
+  // 1a-ii. Compare the app's own @forge/* versions against the versions our
+  // shims are verified against (#10 step 4). Warning-level only, major
+  // mismatches only — see forge-package-versions.ts for why. Never throws, so
+  // a version advisory can't be what breaks a deploy.
+  manifest.warnings.push(...checkAppForgeVersions(absDir, await readAppForgeDeps(absDir)));
+
   // Surface manifest validation warnings (deduped per process — see
   // printManifestWarnings in manifest-validation.ts, F7).
   printManifestWarnings(manifest.warnings);
 
-  // 1b. If there are UI resources, install the bridge and connect to sim
+  // Manual packaging (#40): the app ships prebuilt code in app.package.path
+  // and real Forge uploads it UNMODIFIED. Three deviations from the default
+  // path below: handlers resolve only inside the package dir, modules are
+  // imported without esbuild (bundling breaks require()/__dirname/data files
+  // /wasm — the very things manual packaging legitimizes), and CJS requires
+  // of @forge/* from app code are routed to the shims (the ESM hooks never
+  // see require()).
+  const manualPackaging = manifest.raw.app?.package?.bundler === 'manual@2026';
+  const handlerResolution = {
+    handlersDirectory: manifest.handlersDirectory,
+    manualPackaging,
+  };
+
+  // Sweep old deploy bundles so this dir doesn't grow without bound. Bundles
+  // from previous deploys are no longer needed once their modules are cached
+  // by Node — we generate a fresh one per deploy anyway.
+  await sweepStaleBundles(deployBundleDir(absDir));
+
+  // 2. Build the backend the way `forge deploy` does, BEFORE touching the
+  // simulator: every handler file resolved up front and built in one esbuild
+  // run, one output per file (see bundleEntries). A build that fails deploys
+  // nothing — `forge deploy` fails before upload and the deployed version is
+  // unchanged — so the failure is recorded here and reported per function
+  // below, and the reset a surface asked for happens only after a build that
+  // succeeded. Resolution failures are reported per function in the loop.
+  let bundle: BundleResult | null = null;
+  let buildFailure: BuildFailure | null = null;
+  if (!manualPackaging) {
+    const files = new Set<string>();
+    for (const fnDef of manifest.functions.values()) {
+      try {
+        const { fileStem } = parseHandlerString(fnDef.handler);
+        const f = await resolveHandlerFile(absDir, fileStem, handlerResolution);
+        if (f) files.add(f);
+      } catch { /* reported in the per-function loop */ }
+    }
+    if (files.size > 0) {
+      try {
+        bundle = await bundleHandlers([...files], absDir);
+      } catch (err) {
+        buildFailure = describeBuildFailure(err, absDir);
+      }
+    }
+  }
+
+  if (buildFailure) {
+    // Nothing deploys: `forge deploy` fails before upload and the deployed
+    // version is unchanged, so the simulator is left exactly as it was (no
+    // reset, no wiring, no manifest swap) and every function says why.
+    const errors: Array<{ functionKey: string; error: string }> = manifest.warnings
+      .filter((w) => w.level === 'error')
+      .map((w) => ({ functionKey: 'manifest', error: w.message }));
+    const failing = [...buildFailure.byFile.keys()].map((f) => relative(absDir, f)).join(', ') || 'the bundle';
+    for (const [fnKey, fnDef] of manifest.functions) {
+      let own: string[] | undefined;
+      let file = fnDef.handler;
+      try {
+        const { fileStem } = parseHandlerString(fnDef.handler);
+        const filePath = await resolveHandlerFile(absDir, fileStem, handlerResolution);
+        if (filePath) {
+          own = buildFailure.byFile.get(filePath);
+          file = relative(absDir, filePath);
+        }
+      } catch { /* an unparseable handler string has no file to attribute */ }
+      errors.push({
+        functionKey: fnKey,
+        error: own
+          ? `Build failed in ${file}:\n${own.join('\n')}`
+          : `Not loaded: the build failed in ${failing} (forge deploy uploads nothing when the bundle ` +
+            `fails):\n${buildFailure.summary}`,
+      });
+    }
+    return finishDeploy({ loadedFunctions: [], loadedResources: [], bundle: null, scheduledTriggerFires: [], errors });
+  }
+
+  // 2a. Build the i18n bundle (`__LOCALES__`) from `translations:`, the way
+  // the CLI does at deploy (src/i18n-bundle.ts). Like the backend build, a
+  // bundle the CLI would refuse deploys nothing. An app with no
+  // `translations:` ships no bundle — a hand-written `__LOCALES__` folder
+  // is not one Forge would read, so it is ignored, with a warning that
+  // names the section that does ship locales.
+  let i18nBundle: I18nBundle | null = null;
+  try {
+    i18nBundle = await buildI18nBundle(absDir, manifest);
+  } catch (err) {
+    if (!(err instanceof I18nBundleError)) throw err;
+    const errors: Array<{ functionKey: string; error: string }> = manifest.warnings
+      .filter((w) => w.level === 'error')
+      .map((w) => ({ functionKey: 'manifest', error: w.message }));
+    errors.push({ functionKey: 'translations', error: `${err.message} (forge deploy uploads nothing when the i18n bundle fails)` });
+    return finishDeploy({ loadedFunctions: [], loadedResources: [], bundle: null, scheduledTriggerFires: [], errors });
+  }
+  if (!i18nBundle) warnAboutAuthoredLocales(absDir);
+
+  if (options.reset) {
+    await sim.reset();
+    sim.ui.reset();
+    await options.afterReset?.();
+  }
+
+  // 1b. Bind this simulator to the seams before any app code loads: the
+  // code registers through them, and a backend-only app needs that as much
+  // as one with UI resources. With resources, also install the bridge.
+  setSimulator(sim);
   if (manifest.resources.size > 0) {
     sim.ui.ensureBridge();
   }
@@ -537,6 +995,24 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // so (like real Forge) variable changes take effect at redeploy.
   await sim.variables.inject(absDir);
 
+  // 1e. Serve the i18n bundle built in 2a: the backend reads it off disk
+  // under container.appCodeDir, the frontend fetches it page-relative, both
+  // from sim.i18n. After the reset above, so a reset deploy does not drop
+  // it, and before any app code runs, so a scheduled trigger can translate.
+  // The module titles the product would show are the default locale's
+  // values of their `i18n:` keys (i18n-info.json's `translations`).
+  sim.i18n.load(i18nBundle);
+  if (i18nBundle) {
+    const { locales, fallback } = i18nBundle.info.config;
+    console.log(` 🌐 Translations: ${locales.join(', ')} (default ${fallback.default}; ${I18N_BUNDLE_FOLDER_NAME} built from manifest translations)`);
+    for (const ui of manifest.uiModules) {
+      if (!ui.titleI18nKey) continue;
+      const translated = i18nBundle.info.translations[ui.titleI18nKey]?.[fallback.default];
+      // A frame of a split module keeps its entry-point suffix: "Stats (Edit)".
+      if (translated) ui.title = ui.viewMode ? `${translated} (${entryPointLabel(ui.viewMode)})` : translated;
+    }
+  }
+
   const loadedFunctions: string[] = [];
   const loadedResources: string[] = [];
   const errors: Array<{ functionKey: string; error: string }> = [];
@@ -559,18 +1035,7 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // deploy — the actual duplicate-key footgun. Publish-gate F6.
   sim.resolver.beginDeployEpoch();
 
-  // Sweep old deploy bundles so this dir doesn't grow without bound. Bundles
-  // from previous deploys are no longer needed once their modules are cached
-  // by Node — we generate a fresh one per deploy anyway.
-  await sweepStaleBundles(deployBundleDir(absDir));
-
-  // Reset the @forge/sql migrationRunner singleton BEFORE re-importing app code
-  // (the app's top-level `enqueue` runs at bundle-import time in the loop below).
-  // Without this, an edited migration DDL is silently discarded across redeploys
-  // in the long-lived process — see clearMigrationRegistry for the full rationale.
-  clearMigrationRegistry(absDir);
-
-  // 2. Register @forge/* loader hooks (redirects @forge/api etc. to our shims).
+  // 2b. Register @forge/* loader hooks (redirects @forge/api etc. to our shims).
   //    Called lazily so users don't need --import. Hooks apply to all subsequent
   //    dynamic imports, which is exactly how we load app handler modules below.
   //    Safe to call multiple times — Node deduplicates registered hooks.
@@ -589,6 +1054,21 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     // Fallback: loader hooks already registered via --import, or Node version doesn't support register()
   }
 
+  if (manualPackaging) {
+    // Requires from inside app.package.path must resolve inside it: that
+    // directory is all Forge uploads.
+    interceptCjsForgeRequires(absDir, join(absDir, manifest.handlersDirectory));
+  }
+  // Evict what the previous deploy loaded through require: its bundle.cjs
+  // under .forge-sim/bundles/, and for manual packaging the package
+  // directory, which is loaded as it is. This is what makes a redeploy
+  // actually RELEASE the old module graph; the fresh-URL ESM output this
+  // replaced was retained for the life of the process (Node's ESM registry
+  // never evicts). The rest of the app directory is left alone, its
+  // node_modules above all: see clearRequireCacheUnder.
+  clearRequireCacheUnder(deployBundleDir(absDir));
+  if (manualPackaging) clearRequireCacheUnder(join(absDir, manifest.handlersDirectory));
+
   // 3. Load each function module
   const handlerExports = new Map<string, any>();
   // Per-deploy bundle/import cache keyed by absolute source path. Many manifests
@@ -602,26 +1082,105 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // function scope and dies when this call returns. (F8 root cause)
   const moduleCache = new Map<string, any>();
 
+  if (bundle) {
+    // Advisory: a DIRECT import of an @forge/* package the sim does not
+    // answer. The real package is inlined and runs, but outside the Forge
+    // runtime it may throw or misbehave when called — this is the #1
+    // "works in Forge, breaks mysteriously in the sim" footgun, so name it
+    // at deploy time. (Replaces the loader hook's import-time warning,
+    // which a bundle never triggered.)
+    for (const pkg of unsimulatedForgeImports(bundle)) {
+      const w = {
+        level: 'warning' as const,
+        message: `"${pkg}" is not simulated by forge-sim — the real Atlassian package is bundled ` +
+          `and will run, but outside the Forge runtime it may throw or return unexpected results ` +
+          `when called. If calls into "${pkg}" fail, this is why.`,
+      };
+      manifest.warnings.push(w);
+      printManifestWarnings([w]);
+    }
+    // A frontend package in a backend function works here because the
+    // headless host lives in the same process; on Forge the first call
+    // throws (see FRONTEND_ONLY_PACKAGES).
+    for (const [file, pkgs] of Object.entries(bundle.directForgeImportsByFile)) {
+      for (const pkg of pkgs.filter((p) => FRONTEND_ONLY_PACKAGES.includes(p))) {
+        const w = {
+          level: 'warning' as const,
+          message: `${file} imports ${pkg}, a frontend package, from a backend function. On Forge a function ` +
+            `has no bridge host, so the first call throws "Unable to establish a connection with the Custom UI ` +
+            `bridge". Headless forge-sim answers it because the test process is also the frontend host, so this ` +
+            `works here and fails there: call the bridge from the UI, and @forge/api from the backend.`,
+        };
+        manifest.warnings.push(w);
+        printManifestWarnings([w]);
+      }
+    }
+  }
+
   for (const [fnKey, fnDef] of manifest.functions) {
     try {
       const { fileStem, exportName } = parseHandlerString(fnDef.handler);
-      const filePath = await resolveHandlerFile(absDir, fileStem);
+      const filePath = await resolveHandlerFile(absDir, fileStem, handlerResolution);
+
 
       if (!filePath) {
         errors.push({
           functionKey: fnKey,
-          error: `Could not find handler file for "${fnDef.handler}" (tried src/${fileStem}.{js,ts,mjs,cjs} and ${fileStem}.{js,ts,mjs,cjs})`,
+          error: manualPackaging
+            ? `Could not find handler file for "${fnDef.handler}" under app.package.path ` +
+              `(tried ${manifest.handlersDirectory}/${fileStem}.{js,cjs,ts} — .tsx/.jsx are not loadable ` +
+              `by Node, .mjs is not accepted by Forge lint, and the packaging standard requires CommonJS ` +
+              `handlers). Manual packaging ` +
+              `resolves handlers ONLY inside the package directory — run your build so the ` +
+              `compiled file exists there.`
+            : `Could not find handler file for "${fnDef.handler}" (tried src/${fileStem}.{js,ts,mjs,cjs} and ${fileStem}.{js,ts,mjs,cjs})`,
         });
         continue;
       }
 
-      // Bundle+import the source file exactly once per deploy, reusing the
-      // same module for every manifest function that points at it. See the
+      if (manualPackaging && filePath.endsWith('.ts')) {
+        const w = {
+          level: 'warning' as const,
+          message: `Handler "${fnDef.handler}" resolved to a TypeScript source file ` +
+            `(${filePath.slice(absDir.length + 1)}). Manual packaging uploads files as-is; Node 22.18+ ` +
+            `can strip types, but the Forge runtime's Node is not yours and shipping source is rarely ` +
+            `intended — point app.package.path at your compiled CommonJS output.`,
+        };
+        manifest.warnings.push(w);
+        printManifestWarnings([w]);
+      }
+
+      if (manualPackaging && filePath.endsWith('.js') && (await nearestPackageType(filePath)) === 'module') {
+        const w = {
+          level: 'warning' as const,
+          message: `Handler "${fnDef.handler}" resolved to ${filePath.slice(absDir.length + 1)}, which Node ` +
+            `loads as an ES module because the nearest package.json declares "type": "module". The Forge ` +
+            `packaging standard requires manual-packaged handlers to be CommonJS modules ` +
+            `(developer.atlassian.com/platform/forge/manifest-reference/packaging/standard/) — the Forge ` +
+            `runtime require()s the file. forge-sim can import it, so the app runs here but is off-standard ` +
+            `in production. Build to CommonJS (esbuild --format=cjs, tsc "module": "commonjs", webpack ` +
+            `output.library.type commonjs).`,
+        };
+        manifest.warnings.push(w);
+        printManifestWarnings([w]);
+      }
+
+      // Import the source file exactly once per deploy, reusing the same
+      // module for every manifest function that points at it. See the
       // `moduleCache` comment above for the F8 backstory.
       let mod = moduleCache.get(filePath);
       if (!mod) {
-        const fileUrl = await bundleHandlerToFileUrl(filePath, absDir);
-        mod = await import(fileUrl);
+        if (manualPackaging) {
+          // As-is import — no esbuild. The query string busts the ESM cache
+          // for the entry across deploys; CJS trees were already evicted via
+          // clearRequireCacheUnder above.
+          const fileUrl = pathToFileURL(filePath).href +
+            `?forge-sim-deploy=${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+          mod = await import(fileUrl);
+        } else {
+          if (!bundle) throw new Error(`forge-sim: no bundle was built for ${filePath}`);
+          mod = await importEntry(bundle, filePath);
+        }
         moduleCache.set(filePath, mod);
       }
 
@@ -688,8 +1247,16 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
 
   // 3. Wire up resolvers (UI bridge pattern) and register module routing
   // UI modules reference functions via resolver.function — those functions
-  // export a Resolver's getDefinitions() result (a map of handler functions).
-  // Resolver-defined functions get { payload, context } as a single wrapped object.
+  // export a Resolver's getDefinitions() result, the dispatch closure the
+  // platform calls with the requested key. The sim registers the closure
+  // under its function key and routes a module's invoke to it; the keys it
+  // defines come from the bundler's tag when forge-sim built the bundle.
+  const registerResolverFunction = (fnKey: string, exported: Function): boolean => {
+    const keys = bundledResolverDefinitions(exported);
+    if (keys === null && !detectResolverDispatch(exported)) return false;
+    sim.resolver.registerDispatch(fnKey, exported as any, keys);
+    return true;
+  };
   for (const uiModule of manifest.uiModules) {
     // Register module routing (resolver function key and/or endpoint key)
     sim.registerModuleRoute(uiModule.key, {
@@ -704,27 +1271,29 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     if (!exported) continue;
 
     if (typeof exported === 'object') {
-      // It's a definitions map from Resolver.getDefinitions(). The @forge/resolver
-      // shim already registered these with sim.resolver during bundle evaluation
-      // (each `resolver.define()` call inside user code routes through it). So
-      // this loop is a no-op for keys already present — registering them again
-      // would just trigger the "overwriting" footgun-warning meant for users
-      // who define the same key in two different files. (F8)
+      // A plain `{ foo: fn }` map exported without @forge/resolver: register
+      // each function so invoke() can reach it, once per key (a second
+      // module naming the same function must not re-define its keys and
+      // trip the "overwriting" warning meant for duplicate definitions).
       const already = new Set(sim.resolver.getDefinitions());
       for (const [defKey, defHandler] of Object.entries(exported)) {
         if (typeof defHandler !== 'function') continue;
-        if (!already.has(defKey)) {
-          // User exported a plain `{ foo: fn }` map without using the Resolver
-          // shim — register the function ourselves so invoke() can reach it.
-          sim.resolver.define(defKey, defHandler as any);
-        }
+        if (!already.has(defKey)) sim.resolver.define(defKey, defHandler as any);
         sim.registerResolverOwnership(defKey, uiModule.resolverFunctionKey);
       }
     } else if (typeof exported === 'function') {
-      if (!sim.resolver.getDefinitions().includes(uiModule.resolverFunctionKey)) {
+      if (registerResolverFunction(uiModule.resolverFunctionKey, exported)) {
+        // Ownership (one owner per key) feeds validateResolverAccess and the
+        // module a module-less invoke is attributed to; a key two functions
+        // share is settled by the invoking module's own closure.
+        for (const key of bundledResolverDefinitions(exported) ?? []) {
+          sim.registerResolverOwnership(key, uiModule.resolverFunctionKey);
+        }
+      } else if (!sim.resolver.getDefinitions().includes(uiModule.resolverFunctionKey)) {
+        // A bare `(req) => ...` handler exported as the resolver function.
         sim.resolver.define(uiModule.resolverFunctionKey, exported);
+        sim.registerResolverOwnership(uiModule.resolverFunctionKey, uiModule.resolverFunctionKey);
       }
-      sim.registerResolverOwnership(uiModule.resolverFunctionKey, uiModule.resolverFunctionKey);
     }
   }
 
@@ -738,15 +1307,36 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
           sim.resolver.define(defKey, defHandler as any);
         }
       }
+    } else if (typeof handler === 'function' && !resolverFnKeys.has(fnKey)) {
+      // A resolver function no UI module claims (the loop above only covers
+      // modules with `resolver.function`). Apps call its definitions straight
+      // through sim.invoke(), so it is registered the same way. Trigger,
+      // consumer and web-trigger handlers are never mistaken for one: the
+      // bundler's tag names the closures it built, and the signature
+      // fallback needs `call`/`functionKey`, which (event, context) handlers
+      // do not mention.
+      registerResolverFunction(fnKey, handler);
     }
   }
+
+  // Keys registered by THIS deploy pass. The web-trigger and generic steps
+  // below must not clobber a more specific type registered a few lines up —
+  // but they MUST clobber registrations from a PREVIOUS deploy, or a redeploy
+  // keeps serving the old handler (web triggers did exactly that: the old
+  // guard was `!sim.functions.has(key)`, which is indistinguishable from
+  // "registered by deploy #1"). Fresh code on redeploy is the whole point.
+  const registeredThisDeploy = new Set<string>();
+  const registerFresh = (key: string, handler: (...args: any[]) => any, type: Parameters<typeof sim.registerFunction>[2]) => {
+    sim.registerFunction(key, handler, type);
+    registeredThisDeploy.add(key);
+  };
 
   // 4. Register trigger functions in the function registry
   // Triggers receive (event, context) as two separate arguments.
   for (const trigger of manifest.triggers) {
     const handler = handlerExports.get(trigger.functionKey);
     if (handler && typeof handler === 'function') {
-      sim.registerFunction(trigger.functionKey, handler, 'trigger');
+      registerFresh(trigger.functionKey, handler, 'trigger');
     }
   }
 
@@ -755,42 +1345,54 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // (event, context) as two separate arguments where event is the AsyncEvent
   // ({ body, jobId, retryContext }).
   // v1 (deprecated `resolver: { function, method }` shape): the function
-  // exports a Resolver definitions map; `method` names which definition
+  // exports a Resolver's dispatch closure; `method` names which definition
   // receives queue events, invoked with the resolver convention — a single
   // ({ payload, context }) object where payload is the event body and jobId
-  // rides on context. (Eval-4 F3: this shape used to be a silent event sink.)
+  // rides on context. (This shape used to be a silent event sink.)
+  // What getAppContext() and the runtime budget describe for a delivery: the
+  // consumer module's key, its function, and that function's timeoutSeconds.
+  const consumerRegistration = (consumer: { key: string; functionKey: string }) => ({
+    functionKey: consumer.functionKey,
+    moduleKey: consumer.key,
+    timeoutSeconds: manifest.functions.get(consumer.functionKey)?.timeoutSeconds,
+  });
   for (const consumer of manifest.consumers) {
     const exported = handlerExports.get(consumer.functionKey);
     if (!exported) continue; // missing/failed function already surfaced in errors
 
     if (consumer.resolverMethod !== undefined) {
+      const method = consumer.resolverMethod;
+      // The closure's definition keys, when the bundler tagged it; a plain
+      // `{ key: fn }` map's own keys; null for an untagged closure, whose
+      // keys only it knows (a missing method then fails at delivery).
+      const isDispatch = typeof exported === 'function' && sim.resolver.getDispatchKeys().includes(consumer.functionKey);
       const defs = typeof exported === 'object' ? exported as Record<string, unknown> : undefined;
-      const methodHandler = defs?.[consumer.resolverMethod];
-      if (typeof methodHandler !== 'function') {
-        const availableMethods = defs
-          ? Object.keys(defs).filter((k) => typeof defs[k] === 'function')
-          : [];
+      const available: string[] | null = isDispatch
+        ? (bundledResolverDefinitions(exported) ? [...bundledResolverDefinitions(exported)!] : null)
+        : defs ? Object.keys(defs).filter((k) => typeof defs[k] === 'function') : [];
+      if ((!isDispatch && !defs) || (available && !available.includes(method))) {
         errors.push({
           functionKey: consumer.functionKey,
           error: `Consumer "${consumer.key}" uses the v1 resolver shape with method ` +
-            `"${consumer.resolverMethod}", but function "${consumer.functionKey}" ` +
-            (defs
-              ? `has no resolver definition with that name. Available: ${availableMethods.join(', ') || '(none)'}`
-              : `does not export a Resolver definitions map (export resolver.getDefinitions()).`),
+            `"${method}", but function "${consumer.functionKey}" ` +
+            (isDispatch || defs
+              ? `has no resolver definition with that name. Available: ${available!.join(', ') || '(none)'}`
+              : `does not export a Resolver's definitions (export resolver.getDefinitions()).`),
         });
         continue;
       }
-      const wrapped = wrapV1ConsumerHandler(
-        methodHandler as (req: { payload: unknown; context: unknown }) => unknown
-      );
-      sim.registerFunction(consumer.functionKey, wrapped, 'consumer');
-      sim.registerConsumer(consumer.queue, wrapped);
+      const methodHandler = isDispatch
+        ? (req: { payload: unknown; context: unknown }) => callDispatch(exported as ResolverDispatch, method, req as any)
+        : (defs![method] as (req: { payload: unknown; context: unknown }) => unknown);
+      const wrapped = wrapV1ConsumerHandler(methodHandler);
+      registerFresh(consumer.functionKey, wrapped, 'consumer');
+      sim.registerConsumer(consumer.queue, wrapped, consumerRegistration(consumer));
       continue;
     }
 
     if (typeof exported === 'function') {
-      sim.registerFunction(consumer.functionKey, exported, 'consumer');
-      sim.registerConsumer(consumer.queue, exported);
+      registerFresh(consumer.functionKey, exported, 'consumer');
+      sim.registerConsumer(consumer.queue, exported, consumerRegistration(consumer));
     }
   }
 
@@ -800,7 +1402,7 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   for (const st of manifest.scheduledTriggers) {
     const handler = handlerExports.get(st.functionKey);
     if (handler && typeof handler === 'function') {
-      sim.registerFunction(st.functionKey, handler, 'scheduledTrigger');
+      registerFresh(st.functionKey, handler, 'scheduledTrigger');
     }
   }
 
@@ -812,19 +1414,23 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // the wrong-convention call with a pointer to fireWebTrigger (eval B4).
   for (const wt of manifest.webTriggers) {
     const handler = handlerExports.get(wt.functionKey);
-    if (handler && typeof handler === 'function' && !sim.functions.has(wt.functionKey)) {
-      sim.registerFunction(wt.functionKey, handler, 'webTrigger');
+    if (handler && typeof handler === 'function' && !registeredThisDeploy.has(wt.functionKey)) {
+      registerFresh(wt.functionKey, handler, 'webTrigger');
     }
   }
 
-  // 8. Register remaining functions as generic (if not already registered)
+  // 8. Register remaining functions under the kind the manifest gives them
+  // (pre-uninstall, custom field value, JQL, workflow, action, resolver), or
+  // generic when no known module binds them. The kind is what decides whether
+  // sim.invoke() hands the function a user (function-registry.ts).
   for (const [fnKey, handler] of handlerExports) {
-    if (typeof handler === 'function' && !sim.functions.has(fnKey)) {
-      // Not a trigger, consumer, scheduled trigger, or web trigger —
-      // register as generic
-      sim.registerFunction(fnKey, handler, 'generic');
-      // Also make it available via resolver.define() for backward compat
-      if (!sim.resolver.getDefinitions().includes(fnKey)) {
+    if (typeof handler === 'function' && !registeredThisDeploy.has(fnKey)) {
+      registerFresh(fnKey, handler, manifest.functions.get(fnKey)?.type ?? 'generic');
+      // Also make it available via resolver.define() for backward compat.
+      // Not a dispatch closure: that is reached through its definitions,
+      // and handed a resolver request directly it would die on
+      // `undefined.functionKey`.
+      if (!sim.resolver.getDefinitions().includes(fnKey) && !sim.resolver.getDispatchKeys().includes(fnKey)) {
         sim.resolver.define(fnKey, handler);
       }
     }
@@ -847,13 +1453,14 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
   // scheduled jobs have side effects you don't want on every deploy.
   //
   // Delegates to sim.fireScheduledTrigger — the single source of truth for
-  // the request shape ({ context: { cloudId, moduleKey }, contextToken }),
-  // full context (installContext, connected-account identity), and strict
-  // response validation. This used to be a lenient inline copy that swallowed
-  // missing-statusCode responses; real Forge records a 424 Failed Dependency
-  // for those, so hiding them was an inverted parity violation (the
-  // okr-tracker silent-424, 2026-07-14). Requires loadManifestData to have
-  // run first — see the hoisted call above.
+  // the request shape ({ context: { cloudId, moduleKey }, contextToken }) and
+  // full context (installContext, connected-account identity). Per Atlassian's
+  // scheduled-trigger doc the handler's RETURN VALUE IS IGNORED — so only a
+  // THROWING handler lands in `errors` (and fails the deploy by default). An
+  // earlier version demanded the web-trigger { statusCode } shape and failed
+  // the whole deploy for the no-return handler Atlassian's own example uses
+  // (adversarial 1019 F4). Requires loadManifestData to have run first — see
+  // the hoisted call above.
   const fireScheduled = options.fireScheduledTriggers !== false;
   const scheduledTriggerFires: DeployScheduledTriggerFire[] = [];
   for (const st of fireScheduled ? manifest.scheduledTriggers : []) {
@@ -914,61 +1521,77 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     await sim.fit.init(absDir);
   }
 
-  // Optional TypeScript check (opt-in here; always on for MCP/daemon —
-  // see DeployOptions.typeCheck for the cost rationale). Eval-6 F4.
-  let typeErrors: TypeCheckError[] | undefined;
-  if (options.typeCheck) {
-    const { typeCheck } = await import('./type-checker.js');
-    typeErrors = typeCheck(absDir);
+  return finishDeploy({ loadedFunctions, loadedResources, bundle, scheduledTriggerFires, errors });
+
+  /**
+   * The result every exit of deploy() goes through: the manifest-derived
+   * summaries, the optional type check, and the throwOnError contract.
+   */
+  async function finishDeploy(outcome: {
+    loadedFunctions: string[];
+    loadedResources: string[];
+    bundle: BundleResult | null;
+    scheduledTriggerFires: DeployScheduledTriggerFire[];
+    errors: Array<{ functionKey: string; error: string }>;
+  }): Promise<DeployResult> {
+    const { loadedFunctions, loadedResources, bundle, scheduledTriggerFires, errors } = outcome;
+    // Optional TypeScript check (opt-in here; always on for MCP/daemon —
+    // see DeployOptions.typeCheck for the cost rationale). Eval-6 F4.
+    let typeErrors: TypeCheckError[] | undefined;
+    if (options.typeCheck) {
+      const { typeCheck } = await import('./type-checker.js');
+      typeErrors = typeCheck(absDir);
+    }
+
+    const result: DeployResult = {
+      manifest,
+      loadedFunctions,
+      loadedResources,
+      resolvers: sim.resolver.getDefinitions(),
+      bundle: bundle ? { cached: bundle.cached, inlinedForgePackages: bundle.inlinedForgePackages } : undefined,
+      triggers: manifest.triggers.map((t) => ({
+        key: t.key,
+        events: t.events,
+        function: t.functionKey,
+      })),
+      consumers: manifest.consumers.map((c) => ({
+        key: c.key,
+        queue: c.queue,
+        function: c.functionKey,
+      })),
+      uiModules: manifest.uiModules.map((u) => ({
+        key: u.key,
+        type: u.type,
+        resource: u.resourceKey,
+        resolver: u.resolverFunctionKey,
+      })),
+      webTriggers: manifest.webTriggers.map((wt) => ({
+        key: wt.key,
+        function: wt.functionKey,
+      })),
+      scheduledTriggers: manifest.scheduledTriggers.map((st) => ({
+        key: st.key,
+        function: st.functionKey,
+        interval: st.interval,
+      })),
+      scheduledTriggerFires,
+      errors,
+      // Error-level entries were promoted into `errors` above (eval-6 F5) —
+      // keeping them here too would double-report on every surface.
+      warnings: manifest.warnings.filter((w) => w.level !== 'error'),
+      ...(typeErrors !== undefined ? { typeErrors } : {}),
+    };
+
+    // Eval-6 F3: throw by default so a broken deploy fails AT the deploy, not
+    // 19 tests later with "No resolver defined". MCP / daemon / dev pass
+    // { throwOnError: false } and inform instead.
+    if (
+      options.throwOnError !== false &&
+      (errors.length > 0 || (typeErrors?.length ?? 0) > 0)
+    ) {
+      throw new DeployError(result);
+    }
+
+    return result;
   }
-
-  const result: DeployResult = {
-    manifest,
-    loadedFunctions,
-    loadedResources,
-    resolvers: sim.resolver.getDefinitions(),
-    triggers: manifest.triggers.map((t) => ({
-      key: t.key,
-      events: t.events,
-      function: t.functionKey,
-    })),
-    consumers: manifest.consumers.map((c) => ({
-      key: c.key,
-      queue: c.queue,
-      function: c.functionKey,
-    })),
-    uiModules: manifest.uiModules.map((u) => ({
-      key: u.key,
-      type: u.type,
-      resource: u.resourceKey,
-      resolver: u.resolverFunctionKey,
-    })),
-    webTriggers: manifest.webTriggers.map((wt) => ({
-      key: wt.key,
-      function: wt.functionKey,
-    })),
-    scheduledTriggers: manifest.scheduledTriggers.map((st) => ({
-      key: st.key,
-      function: st.functionKey,
-      interval: st.interval,
-    })),
-    scheduledTriggerFires,
-    errors,
-    // Error-level entries were promoted into `errors` above (eval-6 F5) —
-    // keeping them here too would double-report on every surface.
-    warnings: manifest.warnings.filter((w) => w.level !== 'error'),
-    ...(typeErrors !== undefined ? { typeErrors } : {}),
-  };
-
-  // Eval-6 F3: throw by default so a broken deploy fails AT the deploy, not
-  // 19 tests later with "No resolver defined". MCP / daemon / dev pass
-  // { throwOnError: false } and inform instead.
-  if (
-    options.throwOnError !== false &&
-    (errors.length > 0 || (typeErrors?.length ?? 0) > 0)
-  ) {
-    throw new DeployError(result);
-  }
-
-  return result;
 }

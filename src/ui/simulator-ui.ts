@@ -26,12 +26,19 @@ import {
   resetAll,
   setForgeContext,
   getForgeContext,
-  setActiveCaptureModule,
-  replayCapturedRender,
-  moduleUsesConfig,
   consumeRenderError,
+  consumeMissingResolverError,
+  setStubCurrentScript,
+  dropModuleEventListeners,
+  deliverHostEvent,
 } from './bridge.js';
 import { buildForgeContext, type ForgeContext, type RenderContextOptions } from '../context.js';
+// What a frame's submit persists comes from the module-type registry
+// (docs/reference/module-types.md § Host state).
+import {
+  contextModuleKey, HostStateStore, recordSubmit,
+  GADGET_REFRESH_EVENT, gadgetId, planGadgetRefresh, type GadgetRefreshPlan,
+} from '../module-types/index.js';
 import {
   findByType,
   findFirstByType,
@@ -54,8 +61,11 @@ import type { ForgeSimulator } from '../simulator.js';
 // setSimulator is auto-called in the ForgeSimulator constructor.
 // We keep this import for the defensive re-wire in ensureBridge().
 import { setSimulator } from '../shims/globals.js';
-import { onViewEvent, resetViewEvents, type ViewEventType } from '../shims/forge-bridge.js';
+import { onViewEvent, resetViewEvents, type ViewEventType } from './view-events.js';
 import { pathToFileURL } from 'node:url';
+import { join as joinPath, dirname as dirnamePath, relative as relativePath } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { bundleEntries, importEntry } from '../bundler.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 /**
@@ -201,13 +211,6 @@ export class SimulatorUI {
    */
   private macroConfigDocs = new Map<string, ForgeDoc>();
 
-  /**
-   * Per-macro saved config values: moduleKey → name/value map.
-   * Survives between renders so a view rendered after an inline config save
-   * sees the saved values via context.extension.config / useConfig().
-   */
-  private macroConfigs = new Map<string, Record<string, unknown>>();
-
   /** Which module is currently rendering (set before invoke, cleared after) */
   private activeModuleKey: string | null = null;
   /**
@@ -236,8 +239,25 @@ export class SimulatorUI {
   /** Built Forge context per module (what useProductContext returns) */
   private moduleContexts = new Map<string, ForgeContext>();
 
-  /** Cached resource file paths (so we don't re-resolve on refresh) */
+  /**
+   * What frames submitted and the host holds: a custom field's value per
+   * issue, a macro's saved config. One store for every module type, keyed by
+   * manifest module key and scope; the context builder reads it back into
+   * the frame's host-state key (docs/reference/module-types.md § Host state).
+   */
+  private hostState = new HostStateStore();
+
+  /** Resolved resource file per module, so a refresh does not resolve again. Dropped by forgetResolvedResources(). */
   private resolvedResources = new Map<string, string>();
+  /** Modules whose resolved resource is a manual-packaged (prebuilt) bundle. */
+  private prebuiltResources = new Set<string>();
+  /**
+   * Prebuilt modules: ALL module scripts from the entry HTML in document
+   * order (multi-entry builds list shared bundles before the entry — a
+   * browser executes every one, so headless must import every one).
+   */
+  private prebuiltScriptPaths = new Map<string, string[]>();
+  private prebuiltResourceDirs = new Map<string, string>();
 
   /** Render listeners scoped per module */
   private moduleListeners = new Map<string, Array<(doc: ForgeDoc) => void>>();
@@ -295,6 +315,7 @@ export class SimulatorUI {
       // Listen for view.submit()/close()/refresh() from app code
       this.viewEventUnbind = onViewEvent((event, payload) => {
         const moduleKey = this.getActiveModule() ?? '(unknown)';
+        if (event === 'submit') this.recordHostStateSubmit(moduleKey, payload);
         const listeners = this.viewEventListeners.get(event);
         if (listeners) {
           for (const fn of listeners) {
@@ -374,6 +395,135 @@ export class SimulatorUI {
     return getForgeContext();
   }
 
+  /**
+   * The value a custom field holds for an issue, as the host holds it after
+   * an edit entry point's `view.submit(value)`. The next render of either
+   * entry point for that issue reports it as `extension.fieldValue` (an
+   * explicit `context: { fieldValue }` still wins). `fieldKey` is the
+   * manifest module key; a `--view` / `--edit` key is accepted too. Without
+   * an `issueKey` the value belongs to renders that name no issue.
+   */
+  setFieldValue(fieldKey: string, value: unknown, issueKey?: string): void {
+    this.hostState.set(this.manifestKeyOf(fieldKey), issueKey ?? '', value);
+  }
+
+  /** The value setFieldValue() or a `view.submit()` stored for the field and issue, if any. */
+  getFieldValue(fieldKey: string, issueKey?: string): unknown {
+    return this.hostState.get(this.manifestKeyOf(fieldKey), issueKey ?? '');
+  }
+
+  /**
+   * The host-state value stored for a module and scope: a field's value for
+   * an issue, a macro's config (scope ''). What the registry's `describe`
+   * reads back into the frame's context. `moduleKey` is the manifest module
+   * key; a frame's addressing key is accepted too.
+   */
+  getHostState(moduleKey: string, scope = ''): unknown {
+    return this.hostState.get(this.manifestKeyOf(moduleKey), scope);
+  }
+
+  /** Store a host-state value for a module and scope; see getHostState(). */
+  setHostState(moduleKey: string, scope: string, value: unknown): void {
+    this.hostState.set(this.manifestKeyOf(moduleKey), scope, value);
+  }
+
+  /** The manifest module key behind an addressing key (`--view`, `--edit`, `--config`). */
+  private manifestKeyOf(key: string): string {
+    return contextModuleKey(this.sim.getManifest(), key);
+  }
+
+  /**
+   * A frame's `view.submit()` is the host storing a value when the module
+   * type says that entry point writes host state (a custom field's edit
+   * frame, a macro's config frame); the registry decides and shapes it.
+   * Other submits (view frames, modals) are events only.
+   */
+  private recordHostStateSubmit(moduleKey: string, payload: unknown): void {
+    const extension = this.moduleContexts.get(moduleKey)?.extension as Record<string, unknown> | undefined;
+    this.recordFrameSubmit(moduleKey, payload, extension);
+  }
+
+  /**
+   * Apply a frame's `view.submit()` to the host-state store, given the
+   * extension the frame rendered with (its scope is read off it). Returns
+   * what was stored, or undefined when the frame's submit is an event only.
+   * The dev server calls this for a browser frame's submit.
+   * @internal
+   */
+  recordFrameSubmit(
+    moduleKey: string,
+    payload: unknown,
+    extension: Record<string, unknown> | undefined,
+  ): { manifestKey: string; key: string; scope: string; value: unknown } | undefined {
+    const mod = this.sim.getManifest()?.uiModules.find((m) => m.key === moduleKey);
+    if (!mod) return undefined;
+    const stored = recordSubmit(this.hostState, mod, payload, extension);
+    if (stored?.warning) console.warn(`[forge-sim] "${moduleKey}" view.submit(): ${stored.warning}`);
+    return stored;
+  }
+
+  // ── Dashboard gadget refresh ──────────────────────────────────────────
+
+  /**
+   * What a dashboard refresh does to the deployed gadgets: which view frames
+   * Jira reloads and which frames get `JIRA_DASHBOARD_GADGET_REFRESH`.
+   * `gadgetIdOf` supplies the id a gadget's frame rendered with.
+   * @internal
+   */
+  planGadgetRefresh(moduleKey: string | undefined, gadgetIdOf: (manifestKey: string) => string | undefined): GadgetRefreshPlan {
+    const manifest = this.sim.getManifest();
+    if (moduleKey === undefined) return planGadgetRefresh(manifest);
+    const manifestKey = this.manifestKeyOf(moduleKey);
+    return planGadgetRefresh(manifest, { manifestKey, gadgetId: gadgetIdOf(manifestKey) ?? gadgetId(manifestKey) });
+  }
+
+  /**
+   * Press a refresh button on the simulated dashboard. With a gadget's key
+   * (the manifest key, or one of its frames') it is that gadget's own
+   * button; without one it is the dashboard's.
+   *
+   * A gadget on Jira's default behaviour is reloaded: its rendered view
+   * frame is rendered again with the options it was rendered with. A gadget
+   * with `refreshable: false` in the manifest is left mounted and the event
+   * goes out instead: `JIRA_DASHBOARD_GADGET_REFRESH` reaches every rendered
+   * gadget frame that was not reloaded, with `{ origin: 'gadget', gadgetId }`
+   * for a gadget's button and `{ origin: 'dashboard' }` for the dashboard's.
+   * A gadget's own button on default behaviour sends no event.
+   *
+   * Resolves once every frame it touched has gone quiet, so the docs read
+   * after it are the refreshed ones.
+   *
+   *   await sim.ui.refreshGadget('stats');   // the gadget's refresh button
+   *   await sim.ui.refreshGadget();          // the dashboard's
+   */
+  async refreshGadget(moduleKey?: string): Promise<void> {
+    const renderedGadgetId = (manifestKey: string): string | undefined => {
+      for (const [key, ctx] of this.moduleContexts) {
+        if (this.manifestKeyOf(key) !== manifestKey) continue;
+        const id = (ctx.extension as { gadget?: { id?: unknown } } | undefined)?.gadget?.id;
+        if (typeof id === 'string' || typeof id === 'number') return String(id);
+      }
+      return undefined;
+    };
+    const plan = this.planGadgetRefresh(moduleKey, renderedGadgetId);
+    // One frame at a time, each left to go quiet before the next. Frames
+    // share React's scheduler here, and a re-render that lands in a tick
+    // another frame scheduled is filed under that frame's key.
+    const quiet = () => this.settle(undefined, { warnOnTimeout: false });
+    for (const key of plan.reload) {
+      if (!this.moduleDocs.has(key)) continue;
+      await this.refresh(key);
+      await quiet();
+    }
+    if (plan.event) {
+      for (const key of plan.audience) {
+        if (!this.moduleDocs.has(key)) continue;
+        const called = await deliverHostEvent(GADGET_REFRESH_EVENT, plan.event, (subscriber) => subscriber === key);
+        if (called > 0) await quiet();
+      }
+    }
+  }
+
   /** Wait for the next render (reconcile) from any module. Returns the new ForgeDoc. */
   waitForRender(): Promise<ForgeDoc> {
     return waitForRender();
@@ -445,7 +595,24 @@ export class SimulatorUI {
    *   const select = sim.ui.findFirstByType(doc, 'Select')!;
    *   expect(select.props.options.map(o => o.label)).toContain('Bug');
    */
-  async waitForContent(moduleKey: string, text: string, timeoutMs = 5000): Promise<ForgeDoc> {
+  async waitForContent(
+    moduleKey: string,
+    text: string,
+    timeout: number | { timeoutMs?: number; timeout?: number } = 5000,
+  ): Promise<ForgeDoc> {
+    // Both shapes are accepted on purpose: `settle()` and `sim.idle()` take
+    // `{ timeoutMs }`, so callers (agents especially — two independent
+    // adversarial runs did it) reach for that shape here too. This is a
+    // sim-only test helper, not a Forge parity surface, so converge on what
+    // callers write instead of gatekeeping one calling convention.
+    //
+    // Validation still matters for everything else, because unvalidated
+    // garbage fails SILENTLY in both directions: a stray object made
+    // `Date.now() + obj` NaN (every deadline check false → gave up in ~0ms
+    // reporting "after [object Object]ms"), and a numeric STRING
+    // concatenated into a ~1.7e15 deadline (hung until the test runner's own
+    // timeout, losing this method's diagnostic entirely).
+    const timeoutMs = normalizeWaitTimeout(timeout, moduleKey);
     // Auto-render if this module has never been rendered. Idempotent: once
     // a doc exists in moduleDocs, repeat calls skip this branch entirely.
     if (!this.moduleDocs.has(moduleKey)) {
@@ -604,22 +771,38 @@ export class SimulatorUI {
     // Build a helpful hint when we can detect a likely cause.
     const hints: string[] = [];
 
+    // Hint 0 (highest priority): the UI invoked a key its module's resolver
+    // does not define (or the module has no resolver), so its promise never
+    // settled and the module is stuck on its loading state. Without this the
+    // user just sees "timed out waiting for X / current content: Loading..."
+    // and has to guess.
+    const missingResolver = consumeMissingResolverError();
+    if (missingResolver) {
+      hints.push(
+        `${missingResolver.message}\n      ` +
+        `The UI called invoke() for a key the simulator could not route to this module's ` +
+        `resolver, so it never resolved and the module stayed on its loading state. In Forge ` +
+        `a module reaches only the function its manifest \`resolver.function\` names. Check ` +
+        `the key spelling and which function the module names; if your backend bundles ` +
+        `@forge/resolver, check that the manifest function actually exports getDefinitions().`
+      );
+    }
+
     // Hint 1: macro module with no saved config — likely missed setMacroConfig.
-    // Gated on (a) the bundle actually calling useConfig(), so we don't
-    // fire on macros that don't depend on inline config (N10), and
-    // (b) the doc rendering at all, since if useConfig was never called
-    // we can't make any claim about config dependence.
+    // The app runs the real @forge/react, which exposes no hook for "this
+    // bundle called useConfig()", so the hint cannot be gated on that any
+    // more (N10 used to wrap the shim's useConfig). It is hedged instead.
     try {
       const manifest = this.sim.getManifest();
       const uiModule = manifest?.uiModules.find(m => m.key === moduleKey);
-      if (uiModule?.type === 'macro' && moduleUsesConfig(moduleKey)) {
-        const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-        const savedConfig = this.macroConfigs.get(baseKey);
+      if (uiModule?.type === 'macro') {
+        const baseKey = uiModule.manifestKey ?? uiModule.key;
+        const savedConfig = this.getMacroConfig(baseKey);
         if (!savedConfig || Object.keys(savedConfig).length === 0) {
           hints.push(
-            `Module "${moduleKey}" calls useConfig() but no config has been seeded. ` +
+            `Module "${moduleKey}" is a macro and no config has been seeded. ` +
             `Did you forget sim.ui.setMacroConfig("${baseKey}", {...}) before render()? ` +
-            `useConfig() returns {} until setMacroConfig is called.`
+            `(Only relevant if the macro calls useConfig(), which returns {} until then.)`
           );
         }
       }
@@ -631,7 +814,9 @@ export class SimulatorUI {
     // and the escape-hatch path for composite/nested-data text that the
     // VISIBLE_TEXT_PROPS allowlist doesn't cover (Select.options[].label,
     // Comment.author.text-as-object, DynamicTable cells, etc.)
-    if (doc && !hints.length) {
+    // Always offered when a doc exists — the specific hints above are
+    // guesses, this one is the thing that actually settles it.
+    if (doc) {
       hints.push(
         `The module rendered, but its text content does not include "${text}". ` +
         `Inspect the tree with sim.ui.getForgeDoc("${moduleKey}") to see what's ` +
@@ -755,46 +940,62 @@ export class SimulatorUI {
       );
     }
 
-    // Resolve the resource file path (cache it for refresh)
+    // Resolve the resource reference to a concrete entry (cache for refresh).
+    // One shared resolver covers plain resources, entry maps, and manual
+    // packaging — see resolveUiResourceEntry in deployer.ts. A prebuilt
+    // (manual-packaged) UI Kit entry imports through the exact same flow as
+    // source below: the bundle's inlined @forge/bridge finds the SAME
+    // window.__bridge that installBridge() provides for the shims, so
+    // reconcile capture, invoke routing, and function props all behave
+    // identically — only the imported file differs.
     let resourcePath = this.resolvedResources.get(moduleKey);
+    let prebuilt = this.prebuiltResources.has(moduleKey);
     if (!resourcePath) {
-      const { resolveResourceFile } = await import('../deployer.js');
-      resourcePath = await resolveResourceFile(appDir, resource.path) ?? undefined;
-      if (!resourcePath) {
+      const { resolveUiResourceEntry } = await import('../deployer.js');
+      const resolved = await resolveUiResourceEntry(appDir, resource, uiModule);
+      if (!resolved) {
         throw new Error(`Resource file not found: "${resource.path}" (resolved from ${appDir})`);
       }
+      resourcePath = resolved.filePath;
+      prebuilt = resolved.kind === 'uikit-prebuilt';
 
       // Check if this is a Custom UI module (directory with index.html)
       // Custom UI modules use @forge/bridge in the browser, not @forge/react.
       // sim.ui.render() only works with UIKit modules.
-      const { statSync, existsSync: existsSyncCheck } = await import('node:fs');
-      const { join } = await import('node:path');
-      try {
-        const stat = statSync(resourcePath);
-        if (stat.isDirectory()) {
-          const hasIndexHtml = existsSyncCheck(join(resourcePath, 'index.html'));
-          throw new Error(
-            `UI module "${moduleKey}" is a Custom UI module` +
-            `${hasIndexHtml ? ' (has index.html)' : ''} — ` +
-            `sim.ui.render() only works with UIKit modules that use @forge/react. ` +
-            `Custom UI modules run in an iframe with @forge/bridge and need ` +
-            `\`forge-sim dev\` for browser-based rendering.`
-          );
+      if (!prebuilt) {
+        const { statSync, existsSync: existsSyncCheck } = await import('node:fs');
+        const { join } = await import('node:path');
+        try {
+          const stat = statSync(resourcePath);
+          if (stat.isDirectory()) {
+            const hasIndexHtml = existsSyncCheck(join(resourcePath, 'index.html'));
+            throw new Error(
+              `UI module "${moduleKey}" is a Custom UI module` +
+              `${hasIndexHtml ? ' (has index.html)' : ''} — ` +
+              `sim.ui.render() only works with UIKit modules that use @forge/react. ` +
+              `Custom UI modules run in an iframe with @forge/bridge and need ` +
+              `\`forge-sim dev\` for browser-based rendering.`
+            );
+          }
+        } catch (e) {
+          if (e instanceof Error && e.message.includes('Custom UI module')) throw e;
+          // stat failed — let it continue and fail naturally
         }
-      } catch (e) {
-        if (e instanceof Error && e.message.includes('Custom UI module')) throw e;
-        // stat failed — let it continue and fail naturally
       }
 
       this.resolvedResources.set(moduleKey, resourcePath);
+      if (prebuilt) {
+        this.prebuiltResources.add(moduleKey);
+        this.prebuiltScriptPaths.set(moduleKey, resolved.filePaths ?? [resourcePath]);
+        if (resolved.resourceDir) this.prebuiltResourceDirs.set(moduleKey, resolved.resourceDir);
+      }
     }
 
     this.ensureBridge();
     this.setActiveModule(moduleKey);
-    // Tell the shim's wrapped ForgeReconciler which module to attribute the
-    // captured render/addConfig elements to. This drives the replay path
-    // below when the bundle is cached by the test runner's module loader.
-    setActiveCaptureModule(moduleKey);
+    // Rendering a frame again is a reload: the subscriptions its previous
+    // tree made through events.on() are gone, as a reloaded iframe's are.
+    dropModuleEventListeners(moduleKey);
     // Stash options so `refresh()` can replay them — but strip `macroConfig`,
     // which is a one-shot per-render override and would defeat its own
     // semantics if it persisted into refresh.
@@ -816,23 +1017,13 @@ export class SimulatorUI {
       this.sim, moduleKey, uiModule.type, options ?? {},
     );
 
-    // Macro config injection — three sources, in priority order:
-    //   1. `options.macroConfig` (this render only — one-shot override; F3 from run #8)
-    //   2. A previous `renderInlineConfig().save(values)` for the same key
-    //   3. A previous `sim.ui.setMacroConfig(key, values)` call
-    //
-    // Key shapes:
-    //   - Custom config sub-modules:  "<base>--view" / "<base>--config"
-    //     → strip the suffix to find the saved key
-    //   - Inline config / flat macro:  "<key>"
-    if (uiModule.type === 'macro') {
-      const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-      const oneShot = options?.macroConfig;
-      const saved = this.macroConfigs.get(baseKey) ?? this.macroConfigs.get(moduleKey);
-      const effective = oneShot ?? saved;
-      if (effective !== undefined) {
-        forgeContext.extension = { ...forgeContext.extension, config: effective };
-      }
+    // One-shot macro config: `options.macroConfig` replaces the saved config
+    // for this render only. The saved config itself (setMacroConfig, an
+    // inline save, a config frame's submit) reaches the context through the
+    // registry's `describe` inside buildForgeContext, under any explicit
+    // `context: { config }`.
+    if (uiModule.type === 'macro' && options?.macroConfig !== undefined) {
+      forgeContext.extension = { ...forgeContext.extension, config: options.macroConfig };
     }
 
     this.moduleContexts.set(moduleKey, forgeContext);
@@ -882,56 +1073,116 @@ export class SimulatorUI {
 
       // Import the frontend module — this triggers ForgeReconciler.render()
       // which produces a ForgeDoc via the bridge.
-      // Cache-bust so refresh gets a fresh execution.
-      const fileUrl = pathToFileURL(resourcePath).href;
-      await import(fileUrl + '?t=' + Date.now());
-
-      // If the reconcile hasn't landed yet, wait for it — with a timeout
-      // safety net in case React's reconciler bails out on a tree it
-      // considers unchanged (e.g. refresh of an identical UI), in which
-      // case `reconcile` may never fire and we'd otherwise hang.
       //
-      // Vitest workaround (N9): vitest's vite-node loader caches bundles
-      // by file path and ignores `?t=` query strings, so the cache-bust
-      // is a no-op. On 2nd+ renders the bundle's top-level
-      // ForgeReconciler.render(<App />) call doesn't re-run, no reconcile
-      // pulse fires, and we'd hang forever (or fail at the 100ms race
-      // and leave moduleDocs[key] null). The shim wraps render/addConfig
-      // and captures the React elements; we replay them here against a
-      // fresh container to produce a brand-new reconcile pulse equivalent
-      // to a real bundle re-evaluation.
-      if (!this.moduleDocs.has(moduleKey)) {
-        const replayed = await replayCapturedRender(moduleKey);
-        await Promise.race([
-          renderPromise,
-          new Promise<void>(resolve => setTimeout(resolve, replayed ? 200 : 100)),
-        ]);
-      } else {
-        // Already-rendered module: an explicit render() must be a fresh
-        // mount (re-runs effects, re-fetches data), never a silent no-op.
-        // Under native Node ESM the `?t=` cache-bust re-evaluated the
-        // bundle and a reconcile pulse is landing — wait for it. Under
-        // vite-node (vitest with a linked/inlined forge-sim, e.g.
-        // `npm link`) the import was cached and NO pulse arrives: without
-        // this branch the caller gets the STALE doc from the previous
-        // mount — old props, old fetched data — which silently defeats
-        // scenarios like "seed new KVS state, re-render, assert the UI
-        // picked it up". Detect the missing pulse and replay the captured
-        // element to force a real re-mount.
-        const gotFreshPulse = await Promise.race([
-          renderPromise.then(() => true),
-          new Promise<boolean>(resolve => setTimeout(() => resolve(false), 100)),
-        ]);
-        if (!gotFreshPulse) {
-          const replayed = await replayCapturedRender(moduleKey);
-          if (replayed) {
-            await Promise.race([
-              renderPromise,
-              new Promise<void>(resolve => setTimeout(resolve, 200)),
-            ]);
+      // SOURCE entries are bundled first (src/bundler.ts, platform browser):
+      // @forge/react, @forge/bridge, react and everything else inlined, the
+      // way the resource would be built for Forge, into a fresh per-render
+      // directory. The fresh file is a URL no module cache has seen — Node's
+      // or vite-node's — so a 2nd+ render of the same module is a REAL
+      // re-evaluation (top-level ForgeReconciler.render() runs again), which
+      // is what retired the N9 capture-and-replay workaround. The file is
+      // removed as soon as the import resolves: the module is in memory, and
+      // its sourcemap is inline, so nothing reads it again.
+      //
+      // PREBUILT (manual-packaged) bundles: copy the resource's .js graph
+      // into a fresh per-render directory and import THAT. Two problems, one
+      // move: (1) a page load is a full re-evaluation in a browser, and a
+      // fresh path is the only cache-bust every loader honours — the old
+      // `?t=` query was stripped by vite-node for externalized files (an app
+      // in os.tmpdir()), so a second render was a silent cache hit that never
+      // reconciled and timed out; (2) browsers load entry scripts as
+      // <script type="module"> — always ESM — while Node infers .js format
+      // from the nearest package.json, so the copy ships its own
+      // `{"type":"module"}`, replacing the loader-hook ESM marker. The whole
+      // graph comes along because chunks are imported relative to the entry
+      // (Vite assets/, Rollup chunks/). The directory is NOT removed after
+      // import — lazy chunks (iframe-resizer) may load mid-render —
+      // sweepStaleBundles reclaims render-* dirs. Parcel's multi-entry HTML
+      // lists shared bundles before the entry bundle — a browser executes
+      // every module script in document order, so headless imports every one
+      // in order too (adversarial B2).
+      // A browser page starts with empty translation caches. The real
+      // @forge/bridge the bundle pins is one module instance for the whole
+      // process (src/bundler.ts, PINNED_FRONTEND), so its memoized
+      // i18n-info/locales would otherwise outlive this render — a redeploy,
+      // a new simulator or sim.i18n.setTranslations() would never be seen.
+      this.sim.i18n.resetRuntimeCaches();
+
+      if (prebuilt) {
+        const scriptPaths = this.prebuiltScriptPaths.get(moduleKey) ?? [resourcePath];
+        const srcDir = this.prebuiltResourceDirs.get(moduleKey) ?? dirnamePath(resourcePath);
+        const renderDir = joinPath(appDir, '.forge-sim', 'bundles', `render-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        const { readdir, mkdir: mkdirP, readFile: readFileP, writeFile: writeFileP } = await import('node:fs/promises');
+        await mkdirP(renderDir, { recursive: true });
+        await writeFileP(joinPath(renderDir, 'package.json'), '{ "type": "module" }');
+        for (const rel of await readdir(srcDir, { recursive: true })) {
+          if (!/\.(js|mjs|cjs)$/.test(rel)) continue;
+          const dest = joinPath(renderDir, rel);
+          await mkdirP(dirnamePath(dest), { recursive: true });
+          // read + write, not cp — see bundleEntries' cache-hit note on
+          // vite-node's pathological handling of cp() output.
+          await writeFileP(dest, await readFileP(joinPath(srcDir, rel)));
+        }
+        for (const scriptPath of scriptPaths) {
+          const copied = joinPath(renderDir, relativePath(srcDir, scriptPath));
+          try {
+            // Browser parity for bundler runtimes that derive publicPath from
+            // document.currentScript.src at module eval (adversarial A) — the
+            // ORIGINAL script URL, so assets resolve against the real
+            // resource dir, not the copy. Only touches our headless stub;
+            // cleared in finally like a browser clears it when script
+            // evaluation ends.
+            setStubCurrentScript(pathToFileURL(scriptPath).href);
+            await import(pathToFileURL(copied).href);
+          } catch (importErr: any) {
+            // Prebuilt bundles sometimes touch browser globals at module-eval
+            // time (CSS injection helpers, polyfills beyond the stubbed
+            // document). The raw ReferenceError points into minified code and
+            // says nothing about the cause — translate it.
+            const m = importErr instanceof ReferenceError
+              ? /^(\w+) is not defined/.exec(importErr.message)
+              : null;
+            if (m) {
+              throw new Error(
+                `Prebuilt bundle for module "${moduleKey}" accessed the browser global ` +
+                `"${m[1]}" while loading (headless rendering runs in Node, which doesn't have it). ` +
+                `Configure your bundler to defer DOM access until render, or test this module via ` +
+                `\`forge-sim dev\` in a real browser. Original error: ${importErr.message}`,
+                { cause: importErr },
+              );
+            }
+            throw importErr;
+          } finally {
+            setStubCurrentScript(null);
           }
         }
+      } else {
+        const outDir = joinPath(appDir, '.forge-sim', 'bundles', `render-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        const bundle = await bundleEntries({ appDir, entryPoints: [resourcePath], platform: 'browser', outDir });
+        try {
+          setStubCurrentScript(bundle.url);
+          await importEntry(bundle, resourcePath);
+        } finally {
+          setStubCurrentScript(null);
+          // Not awaited: the window between "module evaluated" and "first
+          // reconcile observed" below is what callers see as the initial
+          // render (a loading state before effects land), and an fs round
+          // trip here would let effects resolve inside it.
+          void rm(outDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
+
+      // Wait for the reconcile pulse the import triggers — with a timeout
+      // safety net in case React's reconciler bails out on a tree it
+      // considers unchanged (e.g. refresh of an identical UI), in which
+      // case `reconcile` may never fire and we'd otherwise hang. An
+      // already-rendered module gets the same treatment: the fresh bundle
+      // above guarantees a fresh mount (effects re-run, data re-fetched),
+      // never a silent no-op handing back the previous doc.
+      await Promise.race([
+        renderPromise,
+        new Promise<void>(resolve => setTimeout(resolve, 100)),
+      ]);
 
       // UIK-003 hard fail: if the reconcile was rejected (raw HTML host
       // elements), surface it as a throw from render() — the doc was never
@@ -944,10 +1195,6 @@ export class SimulatorUI {
       }
 
     } finally {
-      // Stop attributing further render() captures to this module — protects
-      // against unrelated ForgeReconciler.render calls (background scripts,
-      // multi-module apps) from clobbering the captured element.
-      setActiveCaptureModule(null);
       // NOTE: We intentionally leave both activeModuleKey AND context set.
       // React effects (useEffect) fire async invoke() calls that trigger
       // re-renders AFTER this function returns. Those calls need:
@@ -1061,8 +1308,7 @@ export class SimulatorUI {
    * has been saved yet.
    */
   getMacroConfig(moduleKey: string): Record<string, unknown> | undefined {
-    const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-    return this.macroConfigs.get(baseKey) ?? this.macroConfigs.get(moduleKey);
+    return this.hostState.get(this.manifestKeyOf(moduleKey), '') as Record<string, unknown> | undefined;
   }
 
   /**
@@ -1075,8 +1321,7 @@ export class SimulatorUI {
    *   // view sees useConfig() → { age: 5 }
    */
   setMacroConfig(moduleKey: string, values: Record<string, unknown>): void {
-    const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
-    this.macroConfigs.set(baseKey, { ...values });
+    this.hostState.set(this.manifestKeyOf(moduleKey), '', { ...values });
   }
 
   /**
@@ -1089,7 +1334,7 @@ export class SimulatorUI {
 
   private makeInlineConfigHandle(moduleKey: string, doc: ForgeDoc): InlineConfigHandle {
     const ui = this;
-    const baseKey = moduleKey.replace(/--(?:view|config)$/, '');
+    const baseKey = ui.manifestKeyOf(moduleKey);
     return {
       get doc() { return ui.macroConfigDocs.get(moduleKey) ?? doc; },
       moduleKey,
@@ -1120,7 +1365,7 @@ export class SimulatorUI {
             merged[k] = v;
           }
         }
-        ui.macroConfigs.set(baseKey, merged);
+        ui.hostState.set(baseKey, '', merged);
       },
       cancel() {
         // No-op for headless: any stored config is preserved (same as the
@@ -1432,18 +1677,33 @@ export class SimulatorUI {
 
   // ── Reset ─────────────────────────────────────────────────────────────
 
+  /**
+   * Forget which file each module's resource resolved to.
+   *
+   * A resolution belongs to one manifest in one app directory. Whatever
+   * replaces either calls this (a deploy with or without `reset`, a
+   * `loadManifest()`, a reset), so the next render resolves again: a
+   * manifest that now names another file, another app deployed under the
+   * same module key, or a prebuilt frontend rebuilt under new bundle file
+   * names is what gets drawn. Rendered documents and the rest of the UI
+   * state are not touched.
+   */
+  forgetResolvedResources(): void {
+    this.resolvedResources.clear();
+    this.prebuiltResources.clear();
+    this.prebuiltScriptPaths.clear();
+    this.prebuiltResourceDirs.clear();
+  }
+
   /** Reset UI state (ForgeDoc, bridge calls, module docs). Does NOT disconnect simulator. */
   reset(): void {
     resetBridge();
     this.moduleDocs.clear();
     this.macroConfigDocs.clear();
-    this.macroConfigs.clear();
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
-    // Clear the moduleKey→resourcePath cache. Without this, a reset+redeploy
-    // sequence that changes a resource path (e.g. renaming foo.jsx → foo.tsx
-    // in the manifest) keeps serving the stale path. Tracked as N1.
-    this.resolvedResources.clear();
+    this.hostState.clear();
+    this.forgetResolvedResources();
     this.viewEventListeners.clear();
     this.activeModuleKey = null;
     // Clear the per-render resolver context overlay — UI is gone, so post-
@@ -1458,10 +1718,10 @@ export class SimulatorUI {
     resetViewEvents();
     this.moduleDocs.clear();
     this.macroConfigDocs.clear();
-    this.macroConfigs.clear();
     this.moduleRenderConfig.clear();
     this.moduleContexts.clear();
-    this.resolvedResources.clear();
+    this.hostState.clear();
+    this.forgetResolvedResources();
     this.moduleListeners.clear();
     this.viewEventListeners.clear();
     if (this.viewEventUnbind) {
@@ -1477,4 +1737,39 @@ export class SimulatorUI {
     // Per-render overlay clears with the UI (matches `reset()` above).
     this.sim.resolver.setRenderContext(null);
   }
+}
+
+/**
+ * Resolve waitForContent's timeout argument: a bare number of milliseconds,
+ * or the `{ timeoutMs }` options shape its sibling helpers (`settle`,
+ * `sim.idle`) use — plus the common `timeout` alias. Anything else throws a
+ * TypeError naming the problem, because the unvalidated failure modes are
+ * silent (see the call site).
+ */
+function normalizeWaitTimeout(
+  timeout: number | { timeoutMs?: number; timeout?: number },
+  moduleKey: string,
+): number {
+  let value: unknown = timeout;
+  if (typeof timeout === 'object' && timeout !== null) {
+    if ('timeoutMs' in timeout) value = timeout.timeoutMs;
+    else if ('timeout' in timeout) value = (timeout as { timeout?: number }).timeout;
+    else {
+      // An options object with NEITHER key is a typo ({ timeouts: 5 },
+      // { quietMs: 5 }) — silently defaulting to 5000ms would hide it.
+      throw new TypeError(
+        `sim.ui.waitForContent("${moduleKey}", ...): unrecognized options object ` +
+        `${JSON.stringify(timeout)}. Pass a number of milliseconds or { timeoutMs: <number> }.`
+      );
+    }
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new TypeError(
+      `sim.ui.waitForContent("${moduleKey}", ...) expects a timeout in MILLISECONDS ` +
+      `(a number, or { timeoutMs: <number> }), got ${
+        typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)
+      }.`
+    );
+  }
+  return value;
 }

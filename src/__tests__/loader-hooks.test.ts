@@ -1,14 +1,15 @@
 /**
  * Tests for the module loader hooks (src/loader/hooks.ts).
  *
- * Validates that @forge/* imports resolve to compiled dist/shims/*.js files,
- * both when running from source (tsx) and from compiled dist.
+ * Validates that the hook leaves every `@forge/*` package to Node (no shim
+ * remains; the bundler owns interop), warns once about a package the sim has
+ * no answer for, and resolves what Node's strict ESM resolver would not.
  */
 
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { resolve, load } from '../loader/hooks.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resolve as pathResolve, join, sep } from 'node:path';
+import { resolve as pathResolve, join } from 'node:path';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execSync } from 'node:child_process';
@@ -19,53 +20,7 @@ const nextResolve = vi.fn(async (specifier: string) => ({
   shortCircuit: false,
 }));
 
-const EXPECTED_SHIMS = [
-  '@forge/api',
-  '@forge/kvs',
-  '@forge/events',
-  '@forge/resolver',
-  '@forge/react',
-  '@forge/bridge',
-  '@forge/jira-bridge',
-  '@forge/confluence-bridge',
-  '@forge/dashboards-bridge',
-];
-
 describe('Loader Hooks — resolve()', () => {
-  describe('@forge/* shims', () => {
-    for (const pkg of EXPECTED_SHIMS) {
-      it(`resolves ${pkg} to a .js file in dist/shims/`, async () => {
-        nextResolve.mockClear();
-
-        const result = await resolve(pkg, {}, nextResolve);
-
-        expect(result.shortCircuit).toBe(true);
-        expect(nextResolve).not.toHaveBeenCalled();
-
-        // Should be a file:// URL pointing to a .js file
-        expect(result.url).toMatch(/^file:\/\//);
-        expect(result.url).toMatch(/\.js$/);
-
-        // Should be in a shims/ directory
-        const filePath = fileURLToPath(result.url);
-        expect(filePath).toContain(`${sep}shims${sep}`);
-
-        // Should NOT point to a .ts file (the bug we fixed)
-        expect(result.url).not.toMatch(/\.ts$/);
-        expect(filePath).not.toMatch(/\.ts$/);
-      });
-
-      it(`resolves ${pkg} to a file that actually exists`, async () => {
-        const result = await resolve(pkg, {}, nextResolve);
-        const filePath = fileURLToPath(result.url);
-
-        // The compiled shim must exist (requires `npm run build` first)
-        const { access } = await import('node:fs/promises');
-        await expect(access(filePath)).resolves.toBeUndefined();
-      });
-    }
-  });
-
   describe('non-@forge specifiers', () => {
     it('delegates unknown specifiers to nextResolve', async () => {
       nextResolve.mockClear();
@@ -136,6 +91,70 @@ describe('Loader Hooks — resolve()', () => {
       expect(warnings).toHaveLength(0);
     });
 
+    // Adversarial 1019 F11: a manual-packaged app shipping the real
+    // @forge/api in its package got "@forge/manifest is not simulated" at
+    // every boot — @forge/manifest is @forge/api's OWN dependency, imported
+    // from inside node_modules, not anything the app's author wrote or can
+    // act on. Only app-code importers get the advisory.
+    it('does NOT warn when the importer is inside node_modules (transitive dependency)', async () => {
+      await resolve('@forge/transitive-dep-test', {
+        parentURL: 'file:///some/app/dist/node_modules/@forge/api/out/api/index.js',
+      }, nextResolve);
+
+      const warnings = warnSpy.mock.calls.filter(c =>
+        String(c[0]).includes('@forge/transitive-dep-test')
+      );
+      expect(warnings).toHaveLength(0);
+    });
+
+    it('DOES warn when app code is the importer', async () => {
+      await resolve('@forge/app-direct-test', {
+        parentURL: 'file:///some/app/dist/handlers/resolver.js',
+      }, nextResolve);
+
+      const warnings = warnSpy.mock.calls.filter(c =>
+        String(c[0]).includes('@forge/app-direct-test')
+      );
+      expect(warnings).toHaveLength(1);
+    });
+
+    // forge-sim loads @forge/manifest itself, to validate a manifest. From an
+    // npm install its files sit under node_modules and the rule above covers
+    // them; from a checkout or a linked install they do not, and every
+    // `forge-sim dev` start warned about an import the app never made.
+    it.each(['dist/manifest-validation.js', 'src/manifest-validation.ts'])(
+      "does NOT warn when the importer is forge-sim's own %s",
+      async (file) => {
+        const repoRoot = pathResolve(import.meta.dirname, '..', '..');
+        await resolve(`@forge/own-code-test-${file.slice(0, 3)}`, {
+          parentURL: pathToFileURL(join(repoRoot, file)).href,
+        }, nextResolve);
+
+        const warnings = warnSpy.mock.calls.filter(c =>
+          String(c[0]).includes('@forge/own-code-test')
+        );
+        expect(warnings).toHaveLength(0);
+      },
+    );
+
+    it('DOES warn for an app that lives inside the forge-sim checkout', async () => {
+      // The repo's fixture apps: under src/, and still an app's own code.
+      const repoRoot = pathResolve(import.meta.dirname, '..', '..');
+      for (const [tag, file] of [
+        ['unit', 'src/__tests__/fixtures/manual-packaging-app/out/index.js'],
+        ['e2e', 'e2e/fixtures/manual-packaging-ui/out/index.js'],
+      ]) {
+        await resolve(`@forge/fixture-app-test-${tag}`, {
+          parentURL: pathToFileURL(join(repoRoot, file)).href,
+        }, nextResolve);
+      }
+
+      const warnings = warnSpy.mock.calls.filter(c =>
+        String(c[0]).includes('@forge/fixture-app-test')
+      );
+      expect(warnings).toHaveLength(2);
+    });
+
     it('does NOT warn for @forge/sql subpaths', async () => {
       await resolve('@forge/sql/out/migration', {}, nextResolve);
 
@@ -145,7 +164,7 @@ describe('Loader Hooks — resolve()', () => {
       expect(warnings).toHaveLength(0);
     });
 
-    it('does NOT warn for shimmed packages', async () => {
+    it('does NOT warn for packages the sim answers through a seam', async () => {
       await resolve('@forge/api', {}, nextResolve);
       await resolve('@forge/react', {}, nextResolve);
       await resolve('@forge/react/router', {}, nextResolve);
@@ -153,14 +172,15 @@ describe('Loader Hooks — resolve()', () => {
       expect(warnSpy).not.toHaveBeenCalled();
     });
 
-    it('warns with a subpath-specific message for unshimmed subpaths of shimmed packages', async () => {
-      await resolve('@forge/react/some-internal-util', {}, nextResolve);
+    it('does not warn for @forge/resolver or its subpath (the real package needs no seam)', async () => {
+      // `./shared` is its only subpath export — a TYPES-ONLY module (its
+      // runtime JS exports nothing), so `import type` is erased and never
+      // reaches this hook at all; the root package is pure in-process glue
+      // the sim calls as the platform does.
+      await resolve('@forge/resolver', {}, nextResolve);
+      await resolve('@forge/resolver/shared', {}, nextResolve);
 
-      const warning = warnSpy.mock.calls.map(c => String(c[0])).find(m =>
-        m.includes('@forge/react/some-internal-util')
-      );
-      expect(warning).toBeDefined();
-      expect(warning).toContain('not this subpath');
+      expect(warnSpy).not.toHaveBeenCalled();
     });
 
     it('does not warn for non-@forge packages', async () => {
@@ -170,194 +190,29 @@ describe('Loader Hooks — resolve()', () => {
     });
   });
 
-  describe('@forge/sql CJS default-export facade (eval-5 F1 parity fix)', () => {
-    // Real Forge bundles apps with __esModule-honoring interop, so
-    // `import sql from '@forge/sql'` (Atlassian's documented style) yields
-    // the sql instance. Node's native interop yields module.exports instead.
-    // The facade papers over the difference.
+  describe('passthrough packages are left to Node (the bundler does interop now)', () => {
+    // Until Phase 5 this hook papered over Node's CJS default-import
+    // semantics for @forge/sql, @forge/kvs, @forge/object-store, @forge/api
+    // and @forge/react with a synthesized facade, inferred extensions on
+    // deep imports, mapped the product bridges' browser-only entry and
+    // deduplicated React. Every app the simulator runs is bundled first
+    // (src/bundler.ts), where esbuild does all of that, so the hook no longer
+    // rewrites these at all — and must not: a rewrite here would only ever
+    // apply to a manual-packaged app, which real Forge loads as-is.
+    it.each(['@forge/sql', '@forge/kvs', '@forge/api', '@forge/react', '@forge/sql/out/migration'])(
+      'hands %s to nextResolve untouched',
+      async (spec) => {
+        nextResolve.mockClear();
+        const result = await resolve(spec, {}, nextResolve);
+        expect(nextResolve).toHaveBeenCalledWith(spec, {});
+        expect(result.url).toBe(`passthrough://${spec}`);
+      },
+    );
 
-    it('wraps @forge/sql in a facade URL with format module', async () => {
-      const cjsNext = vi.fn(async () => ({
-        url: 'file:///app/node_modules/@forge/sql/out/index.js',
-        format: 'commonjs',
-      }));
-
-      const result = await resolve('@forge/sql', {}, cjsNext);
-
-      expect(result.shortCircuit).toBe(true);
-      expect(result.format).toBe('module');
-      expect(result.url).toBe(
-        'file:///app/node_modules/@forge/sql/out/index.js?forge-sim-cjs-facade'
-      );
-    });
-
-    it('does NOT wrap if the package resolves as native ESM', async () => {
-      const esmNext = vi.fn(async () => ({
-        url: 'file:///app/node_modules/@forge/sql/out/index.js',
-        format: 'module',
-      }));
-
-      const result = await resolve('@forge/sql', {}, esmNext);
-      expect(result.url).not.toContain('forge-sim-cjs-facade');
-    });
-
-    it('wraps @forge/sql subpaths in the facade too (eval-6 F1)', async () => {
-      // The 0.1.5 fix was consciously scoped to the root specifier while its
-      // own motivating repro was the deep import. Never again: subpaths of a
-      // facade package get the same bundler-interop wrapper.
-      const cjsNext = vi.fn(async () => ({
-        url: 'file:///app/node_modules/@forge/sql/out/migration.js',
-        format: 'commonjs',
-      }));
-
-      const result = await resolve('@forge/sql/out/migration', {}, cjsNext);
-
-      expect(result.shortCircuit).toBe(true);
-      expect(result.format).toBe('module');
-      expect(result.url).toBe(
-        'file:///app/node_modules/@forge/sql/out/migration.js?forge-sim-cjs-facade'
-      );
-    });
-
-    it('resolves extensionless subpaths via CommonJS inference when ESM resolution fails (eval-6 F1)', async () => {
-      // @forge/sql has no exports map, so Node's ESM resolver rejects the
-      // extensionless `@forge/sql/out/migration` (ERR_MODULE_NOT_FOUND) while
-      // real Forge's bundler infers the `.js`. The hook falls back to
-      // require.resolve(), which shares the bundler's inference rules.
-      const strictEsmNext = vi.fn(async () => {
-        const err = new Error(
-          "Cannot find module '/x/node_modules/@forge/sql/out/migration'"
-        ) as Error & { code: string };
-        err.code = 'ERR_MODULE_NOT_FOUND';
-        throw err;
-      });
-
-      // No file:// parentURL → resolution falls back to forge-sim's own
-      // node_modules, which has @forge/sql installed.
-      const result = await resolve('@forge/sql/out/migration', {}, strictEsmNext);
-
-      expect(result.shortCircuit).toBe(true);
-      expect(result.format).toBe('module');
-      expect(result.url).toMatch(/\/out\/migration\.js\?forge-sim-cjs-facade$/);
-    });
-
-    it('re-throws the original ESM error when CJS inference also fails', async () => {
-      const strictEsmNext = vi.fn(async () => {
-        const err = new Error('Cannot find module ghost') as Error & { code: string };
-        err.code = 'ERR_MODULE_NOT_FOUND';
-        throw err;
-      });
-
-      await expect(
-        resolve('@forge/sql/out/does-not-exist', {}, strictEsmNext)
-      ).rejects.toThrow('Cannot find module ghost');
-    });
-
-    it('load() synthesizes an ESM facade with bundler default semantics', async () => {
-      const realUrl = 'file:///app/node_modules/@forge/sql/out/index.js';
-      const facadeUrl = realUrl + '?forge-sim-cjs-facade';
-      const next = vi.fn(async () => { throw new Error('nextLoad must not be called'); });
-
-      const result = await load(facadeUrl, {}, next);
-
-      expect(result.shortCircuit).toBe(true);
-      expect(result.format).toBe('module');
-      const source = String(result.source);
-      // Imports the REAL entry (query stripped), not the facade URL
-      expect(source).toContain(`import cjs from ${JSON.stringify(realUrl)}`);
-      expect(source).toContain(`export * from ${JSON.stringify(realUrl)}`);
-      // Bundler interop: honor __esModule
-      expect(source).toContain('__esModule');
-      expect(source).toContain('export default');
-    });
-
-    it('E2E: default import of @forge/sql yields the sql instance under the loader', () => {
-      // Reproduces the eval-5 F1 repro exactly: run real Node with the
-      // registered loader and import @forge/sql the way Atlassian's docs do.
-      const repoRoot = pathResolve(fileURLToPath(import.meta.url), '..', '..', '..');
-      const scriptPath = join(repoRoot, `.tmp-sql-facade-test-${process.pid}.mjs`);
-      writeFileSync(scriptPath, [
-        `import sqlDefault from '@forge/sql';`,
-        `import { sql, migrationRunner } from '@forge/sql';`,
-        `import * as ns from '@forge/sql';`,
-        `console.log(JSON.stringify({`,
-        `  defaultPrepare: typeof sqlDefault.prepare,`,
-        `  defaultIsNamedSql: sqlDefault === sql,`,
-        `  migrationRunner: typeof migrationRunner,`,
-        `  nsDefaultPrepare: typeof ns.default.prepare,`,
-        `}));`,
-      ].join('\n'));
-
-      try {
-        const out = execSync(
-          `node --import ./dist/loader/register.js ${JSON.stringify(scriptPath)}`,
-          { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-        );
-        const parsed = JSON.parse(out.trim().split('\n').pop()!);
-        expect(parsed).toEqual({
-          defaultPrepare: 'function',      // was 'undefined' before the facade
-          defaultIsNamedSql: true,         // exports.default === exports.sql
-          migrationRunner: 'object',       // named exports untouched (it's an instance)
-          nsDefaultPrepare: 'function',    // namespace default matches too
-        });
-      } finally {
-        rmSync(scriptPath, { force: true });
-      }
-    });
-
-    it('E2E: extensionless deep import of @forge/sql/out/migration works under the loader (eval-6 F1)', () => {
-      // The exact eval-6 F1 repro: Atlassian's own migration docs use
-      //   import { migrationRunner } from '@forge/sql/out/migration';
-      // Works under real Forge's bundler, threw ERR_MODULE_NOT_FOUND under
-      // the sim (no exports map + no extension = strict ESM rejection).
-      const repoRoot = pathResolve(fileURLToPath(import.meta.url), '..', '..', '..');
-      const scriptPath = join(repoRoot, `.tmp-sql-migration-test-${process.pid}.mjs`);
-      writeFileSync(scriptPath, [
-        `import { migrationRunner, MigrationRunner } from '@forge/sql/out/migration';`,
-        `console.log(JSON.stringify({`,
-        `  migrationRunner: typeof migrationRunner,`,
-        `  hasEnqueue: typeof migrationRunner.enqueue,`,
-        `  isInstance: migrationRunner instanceof MigrationRunner,`,
-        `}));`,
-      ].join('\n'));
-
-      try {
-        const out = execSync(
-          `node --import ./dist/loader/register.js ${JSON.stringify(scriptPath)}`,
-          { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-        );
-        const parsed = JSON.parse(out.trim().split('\n').pop()!);
-        expect(parsed).toEqual({
-          migrationRunner: 'object',
-          hasEnqueue: 'function',
-          isInstance: true,
-        });
-      } finally {
-        rmSync(scriptPath, { force: true });
-      }
-    });
-  });
-
-  describe('path correctness', () => {
-    it('all shim paths point to dist/ not src/', async () => {
-      for (const pkg of EXPECTED_SHIMS) {
-        const result = await resolve(pkg, {}, nextResolve);
-        const filePath = fileURLToPath(result.url);
-
-        // When running in vitest (from source), the hooks detect .ts and
-        // navigate to dist/shims/. Either way, result must be in dist/.
-        expect(filePath).toContain(`${sep}dist${sep}shims${sep}`);
-      }
-    });
-
-    it('shim filenames match the @forge/X → forge-X.js pattern', async () => {
-      for (const pkg of EXPECTED_SHIMS) {
-        const result = await resolve(pkg, {}, nextResolve);
-        const filePath = fileURLToPath(result.url);
-        const expectedFilename = pkg.replace('@forge/', 'forge-') + '.js';
-
-        expect(filePath).toMatch(new RegExp(`${expectedFilename}$`));
-      }
+    it('does not rewrite react either', async () => {
+      nextResolve.mockClear();
+      const result = await resolve('react', {}, nextResolve);
+      expect(result.url).toBe('passthrough://react');
     });
   });
 

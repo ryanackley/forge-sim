@@ -1,0 +1,20 @@
+modules:
+  macro:
+    - key: survey
+      title: Survey
+      description: A macro with a custom config resource
+      resource: view-resource
+      render: native
+      config:
+        resource: config-resource
+        render: native
+resources:
+  - key: view-resource
+    path: src/view.tsx
+  - key: config-resource
+    path: src/config.tsx
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/macro-custom-config-test
+  name: Macro Custom Config Test

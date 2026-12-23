@@ -1,0 +1,5 @@
+{
+  "panel": { "title": "Greeting panel" },
+  "greeting": "Hello",
+  "farewell": "Goodbye"
+}

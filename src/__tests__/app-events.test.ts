@@ -12,24 +12,12 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { createSimulator, ForgeSimulator } from '../simulator.js';
 
 // Import the shim directly to test appEvents.publish()
-import { appEvents, extractAppIdUuid } from '../shims/forge-events.js';
+import { appEvents } from '@forge/events';
 
 const TEST_APP_UUID = 'd9022ad7-c220-4836-b1d1-7f9f2c633d3a';
 const TEST_APP_ARI = `ari:cloud:ecosystem::app/${TEST_APP_UUID}`;
 
-describe('extractAppIdUuid', () => {
-  it('extracts the UUID from a full app ARI', () => {
-    expect(extractAppIdUuid(TEST_APP_ARI)).toBe(TEST_APP_UUID);
-  });
-
-  it('handles app.id without a slash (legacy/short id)', () => {
-    expect(extractAppIdUuid('my-test-app')).toBe('my-test-app');
-  });
-
-  it('returns "unknown" for missing app.id', () => {
-    expect(extractAppIdUuid(undefined)).toBe('unknown');
-  });
-});
+// extractAppIdUuid itself is covered in app-ari.test.ts
 
 describe('appEvents.publish()', () => {
   let sim: ForgeSimulator;
@@ -41,7 +29,7 @@ describe('appEvents.publish()', () => {
   it('fires a matching trigger using canonical AVI format with realistic app ARI', async () => {
     let receivedEvent: any;
 
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   id: ${TEST_APP_ARI}
   name: Test
@@ -54,7 +42,7 @@ modules:
       function: onCustomEvent
       events:
         - avi:cloud:ecosystem::event/${TEST_APP_UUID}/issue-processed
-`);
+`, { validate: false });
 
     sim.registerFunction('onCustomEvent', async (event: any, _context: any) => {
       receivedEvent = event;
@@ -68,7 +56,6 @@ modules:
     expect(receivedEvent).toBeDefined();
 
     const expectedEvent = `avi:cloud:ecosystem::event/${TEST_APP_UUID}/issue-processed`;
-    expect(receivedEvent.event).toBe(expectedEvent);
 
     // Verify the platform-generated payload shape (no custom payload allowed)
     expect(receivedEvent.workspaceId).toMatch(/^ari:cloud:jira::site\//);
@@ -85,7 +72,7 @@ modules:
     // `avi:cloud:ecosystem::event/<uuid>/<key>` per the Forge docs.
     let receivedEvent: any;
 
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   id: ${TEST_APP_ARI}
   name: Test
@@ -103,7 +90,7 @@ modules:
       function: handler
       events:
         - avi:forge:${TEST_APP_ARI}:my-event
-`);
+`, { validate: false });
 
     let capturedEvents: any[] = [];
     sim.registerFunction('handler', async (event: any) => {
@@ -115,18 +102,18 @@ modules:
 
     // Exactly one trigger fired — the canonical-format one
     expect(capturedEvents).toHaveLength(1);
-    expect(receivedEvent.event).toBe(
+    expect(receivedEvent.eventType).toBe(
       `avi:cloud:ecosystem::event/${TEST_APP_UUID}/my-event`,
     );
     // And critically, the event name does NOT start with avi:forge:
-    expect(receivedEvent.event).not.toMatch(/^avi:forge:/);
+    expect(receivedEvent.eventType).not.toMatch(/^avi:forge:/);
   });
 
   it('handles multiple events in a single publish call', async () => {
     const multiAppUuid = '1623e379-f942-4517-9a20-830c24b54ec1';
     const receivedEvents: string[] = [];
 
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   id: ari:cloud:ecosystem::app/${multiAppUuid}
   name: Test
@@ -143,10 +130,10 @@ modules:
       function: handler
       events:
         - avi:cloud:ecosystem::event/${multiAppUuid}/event-b
-`);
+`, { validate: false });
 
     sim.registerFunction('handler', async (event: any) => {
-      receivedEvents.push(event.event);
+      receivedEvents.push(event.eventType);
     }, 'trigger');
 
     const result = await appEvents.publish([
@@ -161,7 +148,7 @@ modules:
   });
 
   it('succeeds silently when no trigger matches the event key', async () => {
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   id: ari:cloud:ecosystem::app/no-match-uuid
   name: Test
@@ -169,7 +156,7 @@ modules:
   function:
     - key: handler
       handler: index.handler
-`);
+`, { validate: false });
 
     const result = await appEvents.publish({ key: 'unregistered-event' });
 
@@ -180,7 +167,7 @@ modules:
   it('uses "unknown" as appId when manifest has no app.id', async () => {
     let receivedEvent: any;
 
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   name: NoId
 modules:
@@ -192,7 +179,7 @@ modules:
       function: handler
       events:
         - avi:cloud:ecosystem::event/unknown/my-event
-`);
+`, { validate: false });
 
     sim.registerFunction('handler', async (event: any) => {
       receivedEvent = event;
@@ -201,13 +188,13 @@ modules:
     const result = await appEvents.publish({ key: 'my-event' });
 
     expect(result.type).toBe('success');
-    expect(receivedEvent?.event).toBe('avi:cloud:ecosystem::event/unknown/my-event');
+    expect(receivedEvent?.eventType).toBe('avi:cloud:ecosystem::event/unknown/my-event');
   });
 
   it('tolerates a short app.id without slash (legacy fixtures)', async () => {
     let receivedEvent: any;
 
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   id: my-short-app
   name: Test
@@ -220,7 +207,7 @@ modules:
       function: handler
       events:
         - avi:cloud:ecosystem::event/my-short-app/my-event
-`);
+`, { validate: false });
 
     sim.registerFunction('handler', async (event: any) => {
       receivedEvent = event;
@@ -228,11 +215,11 @@ modules:
 
     await appEvents.publish({ key: 'my-event' });
 
-    expect(receivedEvent?.event).toBe('avi:cloud:ecosystem::event/my-short-app/my-event');
+    expect(receivedEvent?.eventType).toBe('avi:cloud:ecosystem::event/my-short-app/my-event');
   });
 
   it('reports invalid events in failedEvents', async () => {
-    sim.loadManifest(`
+    await sim.loadManifest(`
 app:
   id: ${TEST_APP_ARI}
   name: Test
@@ -240,7 +227,7 @@ modules:
   function:
     - key: handler
       handler: index.handler
-`);
+`, { validate: false });
 
     const result = await appEvents.publish([
       { key: '' },

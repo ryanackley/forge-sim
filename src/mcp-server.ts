@@ -53,9 +53,7 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { createServer } from 'node:http';
 import { statSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createSimulator } from './simulator.js';
@@ -73,16 +71,82 @@ import {
 // UI access is now through sim.ui.* — no direct bridge/doc-utils imports
 import { withCapture, type ConsoleLine } from './console-capture.js';
 import { redirectStdoutConsoleToStderr } from './stdio-guard.js';
+import {
+  resolveConnectPolicy,
+  describeConnectPolicy,
+  connectHint,
+  findAvailableCredentials,
+  CONNECT_ENV,
+  type ConnectPolicy,
+} from './auth/connect-policy.js';
+
+// ── Command line ────────────────────────────────────────────────────────
+//
+// --help prints usage and exits instead of starting a server. Handled
+// before the stdio guard so the usage lands on stdout like any CLI's.
+const MCP_ARGV = process.argv.slice(2);
+const MCP_USAGE = `
+  forge-sim-mcp — forge-sim's MCP server (Model Context Protocol)
+
+  Usage:
+    forge-sim-mcp [--connect|--offline]
+
+  Options:
+    --connect      forge_deploy loads stored credentials (~/.forge-sim or the
+                   app's .forge-sim/, or FORGE_SIM_SITE/EMAIL/PAT): unmocked
+                   product API calls then reach your real site
+    --offline      Never load stored credentials (the default)
+    --help, -h     Show this help
+
+  Environment:
+    ${CONNECT_ENV}=1   Same as --connect (0 = same as --offline; a flag beats the env)
+
+  Credentials are opt-in here: by default the simulator stays offline and
+  unmocked product API calls return 501. Mocks always win over the real site.
+  In .mcp.json, add --connect to the server's "args", after the binary:
+    "args": ["--connect"]                                        (forge-sim-mcp)
+    "args": ["-y", "-p", "forge-sim", "forge-sim-mcp", "--connect"]  (npx)
+`;
+if (MCP_ARGV.includes('--help') || MCP_ARGV.includes('-h')) {
+  process.stdout.write(MCP_USAGE);
+  process.exit(0);
+}
+// The server speaks stdio only: an MCP client spawns it and owns both pipes,
+// so there is no listening socket for another process (or a web page the
+// developer has open) to reach. Refuse the old transport flags outright
+// rather than ignoring them and leaving the caller waiting on a port.
+for (const flag of MCP_ARGV) {
+  if (flag === '--http' || flag.startsWith('--port=')) {
+    console.error(
+      `[forge-sim] ${flag}: forge-sim-mcp has no HTTP transport; it speaks stdio to the client that spawns it. ` +
+      `Remove the flag (and any "url" MCP config) and launch it as a stdio server: "command": "forge-sim-mcp".`,
+    );
+    process.exit(2);
+  }
+}
+
+/**
+ * Whether forge_deploy loads stored credentials. Opt-in:
+ * offline unless started with --connect or FORGE_SIM_CONNECT=1. Resolved once
+ * at startup — the server's flags and env do not change under it.
+ */
+let CONNECT_POLICY: ConnectPolicy;
+try {
+  CONNECT_POLICY = resolveConnectPolicy('mcp', {
+    connectFlag: MCP_ARGV.includes('--connect'),
+    offlineFlag: MCP_ARGV.includes('--offline'),
+  });
+} catch (err) {
+  console.error(`[forge-sim] ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(2);
+}
 
 // ── Stdio hygiene (eval-7 F4) ───────────────────────────────────────────
 //
 // Over the stdio transport, stdout IS the JSON-RPC framing channel — any
 // stray `console.log` corrupts the stream. Rebind log/info/debug to stderr
-// before anything else runs. The HTTP transport doesn't use stdout for
-// framing — leave it alone there. See stdio-guard.ts for the full story.
-if (!process.argv.includes('--http')) {
-  redirectStdoutConsoleToStderr();
-}
+// before anything else runs. See stdio-guard.ts for the full story.
+redirectStdoutConsoleToStderr();
 
 // ── Simulator Instance ──────────────────────────────────────────────────
 
@@ -253,6 +317,27 @@ const originalServerTool = server.tool.bind(server) as any;
   return originalServerTool(...rest, wrappedHandler);
 };
 
+// ── Connect policy helpers ──────────────────────────────────────────────
+
+/**
+ * The advisory an offline server attaches when credentials exist that
+ * --connect would load (forge_deploy `auth`, forge_auth_status `atlassian`).
+ */
+function offlineAdvisory(
+  policy: ConnectPolicy,
+  available: { site: string; email?: string; source: 'store' | 'env' },
+) {
+  return {
+    connected: false as const,
+    policy: policy.source === 'default' ? 'opt-in' : 'offline',
+    credentialsFound: available.site,
+    hint:
+      `Credentials for ${available.site} exist (${available.source === 'env' ? 'FORGE_SIM_SITE/EMAIL/PAT env' : 'credential store'}) ` +
+      `but were not loaded: this server is offline, so unmocked product API calls return 501. ` +
+      `To connect: ${connectHint(policy)}.`,
+  };
+}
+
 // ── Tools ───────────────────────────────────────────────────────────────
 
 server.tool(
@@ -285,6 +370,12 @@ server.tool(
             ? 'auto-restart armed — daemon exits after this response; call forge_deploy again, then retry'
             : `kill ${DAEMON_PID}  # MCP client respawns automatically`)
         : null,
+      // Whether forge_deploy loads stored credentials (opt-in: --connect /
+      // FORGE_SIM_CONNECT=1).
+      connectPolicy: {
+        ...CONNECT_POLICY,
+        description: describeConnectPolicy(CONNECT_POLICY),
+      },
     };
     return {
       content: [{ type: 'text' as const, text: JSON.stringify(info, null, 2) }],
@@ -294,17 +385,24 @@ server.tool(
 
 server.tool(
   'forge_deploy',
-  'Deploy a Forge app directory into the simulator. Reads manifest.yml, loads handlers, wires resolvers/consumers/triggers. The app code runs unmodified.',
+  'Deploy a Forge app directory into the simulator. Reads manifest.yml, loads handlers, wires resolvers/consumers/triggers. The app code runs unmodified. ' +
+  'Stored credentials (forge-sim auth, or FORGE_SIM_SITE/EMAIL/PAT) are loaded only when this server was started with --connect ' +
+  '(or FORGE_SIM_CONNECT=1); otherwise the simulator stays offline and unmocked product API calls return 501. Mocks always win over a connected site.',
   {
     appDir: z.string().describe('Path to the Forge app directory (must contain manifest.yml)'),
     reset: z.boolean().optional().describe('Reset simulator state before deploying (default: true)'),
   },
   async ({ appDir, reset }) => {
-    if (reset !== false) {
-      await sim.reset();
-      sim.ui.reset();
-    }
+    // Under --connect each deploy reloads from the store (below), so first
+    // take back what the previous one loaded — reset() keeps provider tokens,
+    // secrets and the LLM key, and a credential removed from the store since
+    // must not stay loaded. Before deploying, as the daemon does: deploy-time
+    // triggers run offline. A no-op when the server never connected.
+    sim.unloadAuth();
 
+    // Whether this call has reloaded yet — a deploy that throws reloads in
+    // the catch instead (see there).
+    let reloaded = false;
     try {
       // Continue-and-inform surface: never throw on deploy errors, always
       // run the type checker (once per MCP iteration is cheap). Errors and
@@ -321,7 +419,9 @@ server.tool(
       // both.
       const consoleStart = sim.getConsoleLogs().length;
       const { result, console: deployConsole } = await withCapture(() =>
-        sim.deploy(appDir, { throwOnError: false, typeCheck: true }),
+        // The reset happens inside deploy(), after the build succeeded: a
+        // failed redeploy leaves the previous version running, as on Forge.
+        sim.deploy(appDir, { throwOnError: false, typeCheck: true, reset: reset !== false }),
       );
       const capturedLines: ConsoleLine[] = [
         ...deployConsole,
@@ -365,16 +465,27 @@ server.tool(
         summary.warnings = result.warnings;
       }
 
-      // Connect auth credentials (env vars + .forge-sim) now that manifest
-      // providers are loaded. Captured too — the 📡 "Connected to real
-      // APIs" banner belongs in the response's console array, not on the
-      // transport (eval-7 F4). `summary.auth` carries the structured form.
-      const { result: authResult, console: authConsole } = await withCapture(() =>
-        sim.loadAuthFromEnv().catch(() => ({ atlassian: { connected: false as const }, providers: [] })),
-      );
-      capturedLines.push(...authConsole);
-      if (authResult.atlassian.connected || authResult.providers.length > 0) {
-        summary.auth = authResult;
+      // Credentials are OPT-IN on this channel: load
+      // them (env vars + .forge-sim) only when the server was started with
+      // --connect / FORGE_SIM_CONNECT=1. Captured too — the 📡 "Connected to
+      // real APIs" banner belongs in the response's console array, not on
+      // the transport (eval-7 F4). `summary.auth` carries the structured form.
+      if (CONNECT_POLICY.connect) {
+        reloaded = true;
+        const { result: authResult, console: authConsole } = await withCapture(() =>
+          sim.loadAuthFromEnv().catch(() => ({ atlassian: { connected: false as const }, providers: [] })),
+        );
+        capturedLines.push(...authConsole);
+        if (authResult.atlassian.connected || authResult.providers.length > 0) {
+          summary.auth = authResult;
+        }
+      } else {
+        // Offline. If credentials exist that --connect WOULD load, say so —
+        // without loading them — so the agent knows why calls answer 501.
+        const available = await findAvailableCredentials(sim.getAppDir() ?? appDir).catch(() => null);
+        if (available) {
+          summary.auth = { atlassian: offlineAdvisory(CONNECT_POLICY, available) };
+        }
       }
 
       // Everything deploy + auth printed, in-band (eval-7 F4). Same shape
@@ -403,8 +514,21 @@ server.tool(
         }],
       };
     } catch (err) {
+      let text = `❌ Deploy failed: ${err instanceof Error ? err.message : String(err)}`;
+      // A --connect server stays connected through a failed deploy, as the
+      // Tools API's /api/deploy does: the unload above already ran, so
+      // reload here — otherwise the previous app (reset: false) runs on
+      // with no credentials until the next deploy that succeeds.
+      if (CONNECT_POLICY.connect && !reloaded) {
+        const { result: authResult } = await withCapture(() =>
+          sim.loadAuthFromEnv().catch(() => ({ atlassian: { connected: false as const }, providers: [] })),
+        );
+        if (authResult.atlassian.connected || authResult.providers.length > 0) {
+          text += `\nauth: ${JSON.stringify(authResult)}`;
+        }
+      }
       return {
-        content: [{ type: 'text' as const, text: `❌ Deploy failed: ${err instanceof Error ? err.message : String(err)}` }],
+        content: [{ type: 'text' as const, text }],
         isError: true,
       };
     }
@@ -415,8 +539,8 @@ server.tool(
   'forge_invoke',
   'Invoke a resolver function by key with an optional payload. Returns the resolver result and any console output captured during execution.',
   {
-    functionKey: z.string().describe('The resolver function key to invoke'),
-    payload: z.record(z.string(), z.any()).optional().describe('Payload to pass to the resolver'),
+    functionKey: z.string().describe('The function to invoke: a resolver definition key, or a manifest function key of any kind (action, workflow, JQL, custom field value, pre-uninstall), which is called with the (payload, context) convention of its kind'),
+    payload: z.record(z.string(), z.any()).optional().describe('Payload to pass to the function, in the shape its module documents'),
     actionKey: z.string().optional().describe('If invoking a Rovo action, the action key — enables input validation against the action schema'),
     moduleKey: z.string().optional().describe('Scope resolver lookup to a specific module — required when multiple modules register the same function key'),
     context: z.record(z.string(), z.any()).optional().describe('Per-call context override (one-shot, does not mutate sticky setContext). Merged onto the base context. Fields match Forge req.context: accountId, cloudId, principal, license, ... Do NOT nest extension here — use the extension param.'),
@@ -491,7 +615,7 @@ server.tool(
 
 server.tool(
   'forge_fire_scheduled_trigger',
-  'Fire a scheduled trigger by key. Validates the response format per Forge docs: handler must return { statusCode, body?, headers?, statusText? }. Returns 424 if response format is invalid.',
+  'Fire a scheduled trigger by key. Per Forge docs the handler\'s return value is ignored — any completion is a success (204 in the result report); a thrown error reports 500 with the message.',
   {
     triggerKey: z.string().describe('The scheduled trigger key from the manifest'),
   },
@@ -552,7 +676,7 @@ server.tool(
   'forge_ui_render',
   'Render a UI module by its manifest key. Loads the module bundle, builds the Forge context (with optional issue/content/space hydration), runs ForgeReconciler.render, and returns the resulting ForgeDoc. Use this when a module has no resolver to invoke (macros, custom field views) or when you want to inspect a module under a specific context. For inline-config macros, also returns the MacroConfig tree if the bundle calls ForgeReconciler.addConfig. NOTE: only the INITIAL reconcile is awaited — if the module uses `useEffect` + `invoke()` to fetch data after mount, the response will show the loading state (e.g. `<Text>Loading...</Text>`). Follow up with `forge_ui_wait_for` to settle the async chain before inspecting or interacting.',
   {
-    moduleKey: z.string().describe('UI module key from the manifest (e.g. "issue-panel", "pet-card"). For sub-module shapes use suffixes: "<key>--view", "<key>--edit", "<key>--config".'),
+    moduleKey: z.string().describe('UI module key from the manifest (e.g. "issue-panel", "pet-card"). A custom field\'s entry points and a macro\'s config are addressed as "<key>--view", "<key>--edit", "<key>--config"; the rendered context still reports the manifest key as moduleKey, with the entry point in extension.entryPoint.'),
     issueKey: z.string().optional().describe('Jira issue key to hydrate context (e.g. "PROJ-1") — also sets project from prefix.'),
     projectKey: z.string().optional().describe('Jira project key to hydrate context (e.g. "PROJ").'),
     contentId: z.string().optional().describe('Confluence content ID to hydrate context.'),
@@ -843,7 +967,9 @@ server.tool(
     }
 
     const dump = sim.kvs.dump();
-    const keys = Object.keys(dump);
+    // Same code-unit key order as kvs.query(), so a listing and a query
+    // page agree on what comes first.
+    const keys = Object.keys(dump).sort();
     const limited = limit ? keys.slice(0, limit) : keys;
     const entries = limited.map((k) => ({ key: k, value: dump[k] }));
 
@@ -1189,8 +1315,14 @@ server.tool(
       const data = await res.json();
 
       if (!res.ok) {
+        // The same envelope the app's @forge/sql gets: code, then the native
+        // error under debug, then the suggestion.
+        const detail = data.debug ? `${data.debug.sqlMessage} (${data.debug.code}, errno ${data.debug.errno})` : data.message;
         return {
-          content: [{ type: 'text' as const, text: `❌ SQL error: ${data.message ?? data.sqlMessage ?? JSON.stringify(data)}` }],
+          content: [{
+            type: 'text' as const,
+            text: `❌ SQL error ${data.code}: ${detail}${data.suggestion ? `\nSuggestion: ${data.suggestion}` : ''}`,
+          }],
           isError: true,
         };
       }
@@ -1324,11 +1456,16 @@ server.tool(
       const tables = await sim.sql.query<Record<string, string>>('SHOW TABLES');
       const tableNames = tables.map((row) => Object.values(row)[0]);
 
-      // Get column counts for each
-      const schema: { name: string; columns: number }[] = [];
+      // Get column counts for each. A view whose table was dropped cannot
+      // be described; report it instead of failing the whole listing.
+      const schema: { name: string; columns?: number; error?: string }[] = [];
       for (const name of tableNames) {
-        const cols = await sim.sql.query(`DESCRIBE \`${name}\``);
-        schema.push({ name, columns: cols.length });
+        try {
+          const cols = await sim.sql.query(`DESCRIBE \`${name}\``);
+          schema.push({ name, columns: cols.length });
+        } catch (err) {
+          schema.push({ name, error: err instanceof Error ? err.message : String(err) });
+        }
       }
 
       return {
@@ -1389,25 +1526,13 @@ server.tool(
   },
   async ({ entityName, key, value, options }) => {
     try {
-      const body: any = { entityName, key, value };
-      if (options?.ifNotExists) {
-        body.options = { keyPolicy: 'FAIL_IF_EXISTS' };
-      } else if (options?.ttlSeconds) {
-        body.options = { ttlSeconds: options.ttlSeconds };
-      }
-
-      const res = await sim.kvs.handleRequest('/api/v1/entity/set', {
-        method: 'POST',
-        body: JSON.stringify(body),
+      // Same public surface the test library uses — the sim validates the
+      // key, the value limits and the entity schema on every write path.
+      await sim.kvs.entity(entityName).set(key, value, {
+        ...(options?.ifNotExists ? { keyPolicy: 'FAIL_IF_EXISTS' as const } : {}),
+        ...(options?.ttlSeconds ? { ttl: { value: options.ttlSeconds, unit: 'SECONDS' as const } } : {}),
       });
-      if (res.ok) {
-        return { content: [{ type: 'text' as const, text: `✅ Set ${entityName}:${key}` }] };
-      }
-      const data = await res.json();
-      return {
-        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
-        isError: true,
-      };
+      return { content: [{ type: 'text' as const, text: `✅ Set ${entityName}:${key}` }] };
     } catch (err) {
       return {
         content: [{ type: 'text' as const, text: `❌ ${err instanceof Error ? err.message : String(err)}` }],
@@ -1466,7 +1591,7 @@ server.tool(
     filterOperator: z.enum(['AND', 'OR']).optional().describe('How to combine filters (default: AND)'),
     sort: z.enum(['ASC', 'DESC']).optional().describe('Sort direction on range key (default: ASC)'),
     cursor: z.string().optional().describe('Pagination cursor from previous query'),
-    limit: z.number().optional().describe('Max results to return (default: 20)'),
+    limit: z.number().optional().describe('Page size, 1-100 (default: 10, as on Forge)'),
   },
   async ({ entityName, indexName, partition, range, filters, filterOperator, sort, cursor, limit }) => {
     try {
@@ -1529,7 +1654,8 @@ server.tool(
 
 server.tool(
   'forge_auth_status',
-  'Show what authentication is available: Atlassian account info, third-party provider tokens, and external auth providers from the manifest.',
+  'Show what authentication is available: Atlassian account info, third-party provider tokens, and external auth providers from the manifest. ' +
+  'Also reports the connect policy (credentials are opt-in: --connect / FORGE_SIM_CONNECT=1) and, when offline, whether stored credentials exist that --connect would load.',
   async () => {
     const output: Record<string, any> = {};
 
@@ -1546,7 +1672,17 @@ server.tool(
       };
     } else {
       output.atlassian = { connected: false };
+      // Offline with credentials on disk / in env: say they exist and how
+      // to use them, without loading them.
+      if (!CONNECT_POLICY.connect) {
+        const available = await findAvailableCredentials(sim.getAppDir()).catch(() => null);
+        if (available) {
+          output.atlassian.available = available;
+          output.atlassian.hint = offlineAdvisory(CONNECT_POLICY, available).hint;
+        }
+      }
     }
+    output.policy = { ...CONNECT_POLICY, description: describeConnectPolicy(CONNECT_POLICY) };
 
     // External auth providers from manifest
     const providers = sim.externalAuth.listProviders();
@@ -1610,13 +1746,18 @@ server.tool(
 
 server.tool(
   'forge_mock_routes',
-  `Register mock HTTP responses for product APIs (Jira, Confluence, Bitbucket) or remotes.
+  `Register mock HTTP responses for product APIs (Jira, Confluence, Bitbucket), remotes, provider remotes, or "stargate" (the gateway: the app's requestAtlassian, requestConnectedData, privacy API, and requestGraph when no forge_mock_graphql operation answers).
 Route keys are "METHOD /path" (e.g. "GET /rest/api/3/version/10001"). Method defaults to GET if omitted.
 Path matching is prefix-based, so "/rest/api/3/issue" matches "/rest/api/3/issue/TEST-1".
 
 Repeated calls MERGE: routes accumulate across calls for the same product, as if all were passed
 in one call. Re-registering the same "METHOD /path" key updates that route's response in place.
 Use forge_reset to wipe all mocks.
+
+Mocks always win over a connected site (--connect), whether registered before or after it, and
+whatever status they return: a mocked 404 is the answer, never a cue to ask the real site. A call
+no route matches goes to the connected site for jira/confluence/bitbucket; for a remote or provider
+remote it answers 404 "No mock route matched" once any route is mocked for that key.
 
 A route value is one of:
   • A bare JSON object → returned as the response body with 200 OK (the common case).
@@ -1639,7 +1780,7 @@ tagged shape above. Real Jira/Confluence bodies frequently include a \`status\` 
 status), so the marker is required to disambiguate "this is the response shape" from "this is just
 data that happens to have a status field".`,
   {
-    product: z.string().describe('Product name: "jira", "confluence", "bitbucket", or a remote key from manifest.yml'),
+    product: z.string().describe('Mock target: "jira", "confluence", "bitbucket", a remote key from manifest.yml (including a provider\'s remote, e.g. "google-apis"), or "stargate" for the app\'s real requestGraph/requestAtlassian (e.g. "POST /graphql")'),
     routes: z.record(z.string(), z.any()).describe('Route map: keys are "METHOD /path" patterns, values are JSON response bodies'),
   },
   async ({ product, routes }) => {
@@ -1670,6 +1811,11 @@ server.tool(
   `Register mock responses for Atlassian GraphQL (gateway) operations, keyed by operation name.
 Values are the full response body (typically { data: { ... } }).
 Use '*' as a catch-all for anonymous or unmatched operations.
+
+These answer the app's own @forge/api requestGraph() and requestTeamworkGraph() calls (the
+operation name comes from the request's operationName, else the query text), and they win over a
+forge_mock_routes mock of "stargate" "POST /graphql". With --connect, an operation no mock answers
+goes to the site's gateway.
 
 Example:
   operations: {
@@ -1725,7 +1871,16 @@ Example:
   },
   async ({ content, tool_calls, finish_reason }) => {
     try {
-      sim.llm.mockResponse({ content, tool_calls, finish_reason });
+      // LlmToolCall.function.arguments is `object` (real @forge/llm typing);
+      // accept JSON strings at the MCP boundary and parse them here
+      const normalizedToolCalls = tool_calls?.map(tc => ({
+        ...tc,
+        function: {
+          ...tc.function,
+          arguments: typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments) : tc.function.arguments,
+        },
+      }));
+      sim.llm.mockResponse({ content, tool_calls: normalizedToolCalls, finish_reason });
       const desc = tool_calls?.length
         ? `mock with ${tool_calls.length} tool call(s)`
         : `mock text response (${typeof content === 'string' ? content.slice(0, 60) : 'array'}${typeof content === 'string' && content.length > 60 ? '...' : ''})`;
@@ -1898,7 +2053,12 @@ server.resource(
           consumers: manifest.consumers,
           triggers: manifest.triggers,
           scheduledTriggers: manifest.scheduledTriggers,
-          resources: [...manifest.resources.entries()].map(([k, v]) => ({ key: k, path: v.path })),
+          resources: [...manifest.resources.entries()].map(([k, v]) => ({
+            key: k,
+            path: v.path,
+            ...(v.bundler !== undefined ? { bundler: v.bundler } : {}),
+            ...(v.entry !== undefined ? { entry: v.entry } : {}),
+          })),
         }, null, 2),
       }],
     };
@@ -1973,33 +2133,10 @@ server.resource(
 // ── Start ───────────────────────────────────────────────────────────────
 
 async function main() {
-  const args = process.argv.slice(2);
-  const httpMode = args.includes('--http');
-  const port = parseInt(args.find((a) => a.startsWith('--port='))?.split('=')[1] ?? '3100');
-
-  if (httpMode) {
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => 'forge-sim-session' });
-    await server.connect(transport);
-
-    const httpServer = createServer(async (req, res) => {
-      const url = new URL(req.url ?? '/', `http://localhost:${port}`);
-      if (url.pathname === '/mcp') {
-        await transport.handleRequest(req, res);
-      } else {
-        res.writeHead(404).end('Not found');
-      }
-    });
-
-    // Loopback only — the MCP HTTP endpoint executes SQL/KVS operations with
-    // no auth, so it must never accept connections from other machines.
-    httpServer.listen(port, '127.0.0.1', () => {
-      console.error(`[forge-sim] MCP server running on http://localhost:${port}/mcp`);
-    });
-  } else {
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
-    console.error('[forge-sim] MCP server running on stdio');
-  }
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error('[forge-sim] MCP server running on stdio');
+  console.error(`[forge-sim] ${describeConnectPolicy(CONNECT_POLICY)}`);
 }
 
 main().catch((err) => {

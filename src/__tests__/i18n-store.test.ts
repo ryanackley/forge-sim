@@ -1,13 +1,16 @@
 /**
- * Tests for I18nStore — translation file loading, fallback chains,
- * dot-path key resolution, and programmatic overrides.
+ * Tests for I18nStore — serving a deployed i18n bundle (built from the
+ * manifest's translations:, src/i18n-bundle.ts) to the real packages:
+ * the info file and locales the frontend fetches, the directory the
+ * backend reads off disk, fallback chains, dot-path keys, and the sim-only
+ * override layer.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { I18nStore } from '../i18n-store.js';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { I18nStore } from '../i18n-store.js';
+import type { I18nBundle } from '../i18n-bundle.js';
 
 // ── Test fixtures ───────────────────────────────────────────────────────
 
@@ -40,41 +43,29 @@ const JA_JP = {
   farewell: 'さようなら',
 };
 
-const I18N_INFO = {
-  config: {
-    locales: ['en-US', 'fr-FR', 'ja-JP'],
-    fallback: {
-      default: 'en-US',
-      'fr-FR': ['en-US'],
-      'ja-JP': ['en-US'],
-      'de-DE': ['en-US'],
-    },
+const CONFIG = {
+  locales: ['en-US', 'fr-FR', 'ja-JP'],
+  fallback: {
+    default: 'en-US',
+    'fr-FR': ['en-US'],
+    'ja-JP': ['en-US'],
+    'de-DE': ['en-US'],
   },
 };
 
-// ── Helpers ─────────────────────────────────────────────────────────────
-
-let tempDir: string;
-
-function createTempAppDir(layout: 'src' | 'root' = 'src'): string {
-  tempDir = join(tmpdir(), `forge-sim-i18n-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  const localesDir = layout === 'src'
-    ? join(tempDir, 'src', '__LOCALES__')
-    : join(tempDir, '__LOCALES__');
-
-  mkdirSync(localesDir, { recursive: true });
-  writeFileSync(join(localesDir, 'i18n-info.json'), JSON.stringify(I18N_INFO));
-  writeFileSync(join(localesDir, 'en-US.json'), JSON.stringify(EN_US));
-  writeFileSync(join(localesDir, 'fr-FR.json'), JSON.stringify(FR_FR));
-  writeFileSync(join(localesDir, 'ja-JP.json'), JSON.stringify(JA_JP));
-
-  return tempDir;
-}
-
-function cleanupTempDir(): void {
-  if (tempDir) {
-    try { rmSync(tempDir, { recursive: true, force: true }); } catch {}
-  }
+/** What buildI18nBundle produces for a manifest with the three locales and one i18n: title. */
+function bundle(): I18nBundle {
+  return {
+    info: {
+      translations: { 'nav.home': { 'en-US': 'Home', 'fr-FR': 'Accueil' } },
+      config: CONFIG,
+    },
+    resources: new Map([
+      ['en-US', EN_US],
+      ['fr-FR', FR_FR],
+      ['ja-JP', JA_JP],
+    ]),
+  };
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -87,283 +78,201 @@ describe('I18nStore', () => {
   });
 
   afterEach(() => {
-    cleanupTempDir();
+    store.dispose();
   });
 
-  // ── Loading ─────────────────────────────────────────────────────────
+  // ── What the frontend fetches ───────────────────────────────────────
 
-  describe('loadFromAppDir', () => {
-    it('loads from src/__LOCALES__/', () => {
-      const appDir = createTempAppDir('src');
-      expect(store.loadFromAppDir(appDir)).toBe(true);
-      expect(store.hasTranslations).toBe(true);
-    });
-
-    it('loads from root __LOCALES__/', () => {
-      const appDir = createTempAppDir('root');
-      expect(store.loadFromAppDir(appDir)).toBe(true);
-      expect(store.hasTranslations).toBe(true);
-    });
-
-    it('prefers src/__LOCALES__ over root', () => {
-      const appDir = createTempAppDir('src');
-      // Also create root __LOCALES__ with different content
-      const rootLocales = join(appDir, '__LOCALES__');
-      mkdirSync(rootLocales, { recursive: true });
-      writeFileSync(join(rootLocales, 'en-US.json'), JSON.stringify({ greeting: 'Root Hello' }));
-
-      store.loadFromAppDir(appDir);
-      // Should read from src/, not root
-      return store.getTranslationResource('en-US').then(res => {
-        expect(res.greeting).toBe('Hello'); // from src/__LOCALES__
+  describe('info', () => {
+    it("is the whole i18n-info.json in the CLI's shape once a bundle is loaded", () => {
+      store.load(bundle());
+      expect(store.info).toEqual({
+        translations: { 'nav.home': { 'en-US': 'Home', 'fr-FR': 'Accueil' } },
+        config: CONFIG,
       });
     });
 
-    it('returns false when no __LOCALES__ directory exists', () => {
-      const appDir = join(tmpdir(), `forge-sim-i18n-empty-${Date.now()}`);
-      mkdirSync(appDir, { recursive: true });
-      tempDir = appDir; // for cleanup
-      expect(store.loadFromAppDir(appDir)).toBe(false);
-      expect(store.hasTranslations).toBe(false);
-    });
-  });
-
-  // ── Config ──────────────────────────────────────────────────────────
-
-  describe('getI18nInfoConfig', () => {
-    it('reads i18n-info.json from disk', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const config = await store.getI18nInfoConfig();
-      expect(config.locales).toEqual(['en-US', 'fr-FR', 'ja-JP']);
-      expect(config.fallback.default).toBe('en-US');
+    it('is null with nothing loaded: the app ships no bundle', async () => {
+      expect(store.info).toBeNull();
+      await expect(store.getI18nInfoConfig()).rejects.toThrow(/no `translations:` section/);
     });
 
-    it('returns override config when set programmatically', async () => {
-      store.setConfig({
-        locales: ['de-DE'],
-        fallback: { default: 'de-DE' },
+    it('is the override config when one is set', async () => {
+      store.load(bundle());
+      store.setConfig({ locales: ['en-US'], fallback: { default: 'en-US' } });
+      expect(await store.getI18nInfoConfig()).toEqual({ locales: ['en-US'], fallback: { default: 'en-US' } });
+    });
+
+    it('is synthesized from the override locales when only overrides exist', async () => {
+      store.setTranslations('fr-FR', FR_FR);
+      store.setTranslations('en-US', EN_US);
+      expect(await store.getI18nInfoConfig()).toEqual({
+        locales: ['fr-FR', 'en-US'],
+        fallback: { default: 'fr-FR' },
       });
-
-      const config = await store.getI18nInfoConfig();
-      expect(config.locales).toEqual(['de-DE']);
+      expect(store.info!.translations).toEqual({});
     });
 
-    it('returns minimal default when no locales dir and no overrides', async () => {
-      const config = await store.getI18nInfoConfig();
-      expect(config.locales).toEqual(['en-US']);
-      expect(config.fallback.default).toBe('en-US');
-    });
-
-    it('uses override locales for default config when overrides exist', async () => {
-      store.setTranslations('pt-BR', { hello: 'Olá' });
-
-      const config = await store.getI18nInfoConfig();
-      expect(config.locales).toContain('pt-BR');
-      expect(config.fallback.default).toBe('pt-BR');
+    it('adds an override locale the bundle lacks to the served config', async () => {
+      store.load(bundle());
+      store.setTranslations('de-DE', { greeting: 'Hallo' });
+      expect((await store.getI18nInfoConfig()).locales).toEqual(['en-US', 'fr-FR', 'ja-JP', 'de-DE']);
     });
   });
-
-  // ── Translation Resources ──────────────────────────────────────────
 
   describe('getTranslationResource', () => {
-    it('reads locale JSON from disk', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const enUS = await store.getTranslationResource('en-US');
-      expect(enUS.greeting).toBe('Hello');
-      expect(enUS.farewell).toBe('Goodbye');
+    it('serves a locale from the bundle', async () => {
+      store.load(bundle());
+      expect(await store.getTranslationResource('en-US')).toEqual(EN_US);
+      expect((await store.getTranslationResource('fr-FR')).nav).toEqual(FR_FR.nav);
     });
 
-    it('reads nested translation objects', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const enUS = await store.getTranslationResource('en-US');
-      expect((enUS.nav as any).home).toBe('Home');
+    it('throws for a locale the bundle does not ship', async () => {
+      store.load(bundle());
+      await expect(store.getTranslationResource('xx-XX')).rejects.toThrow(/No translation resource for locale "xx-XX"/);
     });
 
-    it('caches resources after first read', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const first = await store.getTranslationResource('en-US');
-      const second = await store.getTranslationResource('en-US');
-      expect(first).toBe(second); // same reference
+    it('throws for every locale with nothing loaded', async () => {
+      await expect(store.getTranslationResource('en-US')).rejects.toThrow(/ships no __LOCALES__/);
     });
 
-    it('throws for unknown locale', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      await expect(store.getTranslationResource('xx-XX')).rejects.toThrow('xx-XX');
-    });
-
-    it('returns programmatic overrides over disk files', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      store.setTranslations('en-US', { greeting: 'Overridden!' });
-
-      const enUS = await store.getTranslationResource('en-US');
-      expect(enUS.greeting).toBe('Overridden!');
+    it('an override wins over the bundle for its locale only', async () => {
+      store.load(bundle());
+      store.setTranslations('en-US', { greeting: 'Override' });
+      expect(await store.getTranslationResource('en-US')).toEqual({ greeting: 'Override' });
+      expect(await store.getTranslationResource('fr-FR')).toEqual(FR_FR);
     });
   });
 
-  // ── getTranslations ─────────────────────────────────────────────────
+  // ── What the backend reads off disk ─────────────────────────────────
+
+  describe('i18nRootDir', () => {
+    it('materializes the bundle as <root>/__LOCALES__ with the info file and one JSON per locale', () => {
+      store.load(bundle());
+      const dir = join(store.i18nRootDir(), '__LOCALES__');
+      expect(JSON.parse(readFileSync(join(dir, 'i18n-info.json'), 'utf8'))).toEqual(store.info);
+      expect(JSON.parse(readFileSync(join(dir, 'fr-FR.json'), 'utf8'))).toEqual(FR_FR);
+      expect(JSON.parse(readFileSync(join(dir, 'ja-JP.json'), 'utf8'))).toEqual(JA_JP);
+    });
+
+    it('has no __LOCALES__ folder with nothing loaded, and removes it when the bundle goes', () => {
+      const root = store.i18nRootDir();
+      expect(existsSync(root)).toBe(true);
+      expect(existsSync(join(root, '__LOCALES__'))).toBe(false);
+
+      store.load(bundle());
+      expect(existsSync(join(store.i18nRootDir(), '__LOCALES__', 'en-US.json'))).toBe(true);
+
+      store.load(null);
+      expect(store.i18nRootDir()).toBe(root);
+      expect(existsSync(join(root, '__LOCALES__'))).toBe(false);
+    });
+
+    it('rewrites the files when an override changes, not on every read', () => {
+      store.load(bundle());
+      const file = join(store.i18nRootDir(), '__LOCALES__', 'en-US.json');
+      expect(JSON.parse(readFileSync(file, 'utf8')).greeting).toBe('Hello');
+      store.setTranslations('en-US', { greeting: 'Changed' });
+      expect(JSON.parse(readFileSync(join(store.i18nRootDir(), '__LOCALES__', 'en-US.json'), 'utf8')).greeting).toBe('Changed');
+    });
+
+    it('dispose() removes the directory', () => {
+      store.load(bundle());
+      const root = store.i18nRootDir();
+      store.dispose();
+      expect(existsSync(root)).toBe(false);
+    });
+  });
+
+  // ── High-level helpers ──────────────────────────────────────────────
 
   describe('getTranslations', () => {
-    it('returns translations for a valid locale', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
+    beforeEach(() => store.load(bundle()));
 
-      const result = await store.getTranslations('fr-FR');
-      expect(result.locale).toBe('fr-FR');
-      expect(result.translations?.greeting).toBe('Bonjour');
+    it('returns translations for a valid locale', async () => {
+      expect(await store.getTranslations('fr-FR')).toEqual({ locale: 'fr-FR', translations: FR_FR });
     });
 
     it('falls back when locale is missing and fallback=true', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      // de-DE doesn't exist as a file, but fallback chain says de-DE → en-US
-      const result = await store.getTranslations('de-DE', { fallback: true });
-      expect(result.locale).toBe('en-US');
-      expect(result.translations?.greeting).toBe('Hello');
+      expect(await store.getTranslations('de-DE')).toEqual({ locale: 'en-US', translations: EN_US });
     });
 
     it('returns null translations when locale missing and fallback=false', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const result = await store.getTranslations('de-DE', { fallback: false });
-      expect(result.locale).toBe('de-DE');
-      expect(result.translations).toBeNull();
+      expect(await store.getTranslations('de-DE', { fallback: false })).toEqual({ locale: 'de-DE', translations: null });
     });
 
-    it('falls back to default locale as last resort', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      // Use a locale with no fallback chain entry
-      const result = await store.getTranslations('ko-KR', { fallback: true });
-      expect(result.locale).toBe('en-US'); // default fallback
-      expect(result.translations?.greeting).toBe('Hello');
+    it('falls back to the default locale as a last resort', async () => {
+      expect(await store.getTranslations('xx-XX')).toEqual({ locale: 'en-US', translations: EN_US });
     });
 
-    it('works with programmatic overrides only (no disk)', async () => {
-      store.setTranslations('en-US', { hello: 'Hi there' });
+    it('works with overrides only (no bundle)', async () => {
+      store.load(null);
+      store.setTranslations('en-US', { greeting: 'Hi' });
+      expect(await store.getTranslations('en-US')).toEqual({ locale: 'en-US', translations: { greeting: 'Hi' } });
+      expect(await store.getTranslations('fr-FR')).toEqual({ locale: 'en-US', translations: { greeting: 'Hi' } });
+    });
 
-      const result = await store.getTranslations('en-US');
-      expect(result.translations?.hello).toBe('Hi there');
+    it('returns null translations with nothing loaded at all', async () => {
+      store.load(null);
+      expect(await store.getTranslations('en-US')).toEqual({ locale: 'en-US', translations: null });
     });
   });
-
-  // ── createTranslationFunction ─────────────────────────────────────
 
   describe('createTranslationFunction', () => {
-    it('creates a function that translates simple keys', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
+    beforeEach(() => store.load(bundle()));
 
+    it('translates simple keys', async () => {
       const t = await store.createTranslationFunction('en-US');
       expect(t('greeting')).toBe('Hello');
-      expect(t('farewell')).toBe('Goodbye');
     });
 
-    it('resolves dot-path keys', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
+    it('resolves dot-path keys, a flattened key first', async () => {
+      store.setTranslations('fr-FR', { ...FR_FR, 'nav.home': 'Flat' });
+      const en = await store.createTranslationFunction('en-US');
+      expect(en('nav.nested.deep')).toBe('Deep value');
+      const fr = await store.createTranslationFunction('fr-FR');
+      expect(fr('nav.home')).toBe('Flat');
+    });
 
+    it('returns defaultValue, then the key, for a missing key', async () => {
       const t = await store.createTranslationFunction('en-US');
-      expect(t('nav.home')).toBe('Home');
-      expect(t('nav.settings')).toBe('Settings');
-      expect(t('nav.nested.deep')).toBe('Deep value');
+      expect(t('missing', 'Default')).toBe('Default');
+      expect(t('missing')).toBe('missing');
     });
 
-    it('returns defaultValue for missing keys', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
+    it('returns an identity function when nothing is loaded', async () => {
+      store.load(null);
       const t = await store.createTranslationFunction('en-US');
-      expect(t('missing.key', 'Fallback')).toBe('Fallback');
-    });
-
-    it('returns key itself when no defaultValue and key is missing', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const t = await store.createTranslationFunction('en-US');
-      expect(t('missing.key')).toBe('missing.key');
-    });
-
-    it('works with different locales', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const tEN = await store.createTranslationFunction('en-US');
-      const tFR = await store.createTranslationFunction('fr-FR');
-      const tJA = await store.createTranslationFunction('ja-JP');
-
-      expect(tEN('greeting')).toBe('Hello');
-      expect(tFR('greeting')).toBe('Bonjour');
-      expect(tJA('greeting')).toBe('こんにちは');
-    });
-
-    it('returns identity function when no translations loaded', async () => {
-      // No app dir, no overrides
-      const t = await store.createTranslationFunction('en-US');
-      expect(t('some.key')).toBe('some.key');
-      expect(t('some.key', 'Default')).toBe('Default');
+      expect(t('greeting')).toBe('greeting');
+      expect(t('greeting', 'Fallback')).toBe('Fallback');
     });
   });
 
-  // ── clear ──────────────────────────────────────────────────────────
+  // ── Lifecycle ───────────────────────────────────────────────────────
 
-  describe('clear', () => {
-    it('resets all state', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-      store.setTranslations('xx-XX', { test: 'value' });
-
+  describe('clear / hasTranslations / getAvailableLocales', () => {
+    it('hasTranslations reflects a bundle or an override', () => {
+      expect(store.hasTranslations).toBe(false);
+      store.load(bundle());
       expect(store.hasTranslations).toBe(true);
-
       store.clear();
-
       expect(store.hasTranslations).toBe(false);
-    });
-  });
-
-  // ── hasTranslations ────────────────────────────────────────────────
-
-  describe('hasTranslations', () => {
-    it('false by default', () => {
-      expect(store.hasTranslations).toBe(false);
-    });
-
-    it('true after loading from app dir', () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
+      store.setTranslations('en-US', EN_US);
       expect(store.hasTranslations).toBe(true);
     });
 
-    it('true after programmatic setTranslations', () => {
-      store.setTranslations('en-US', { key: 'value' });
-      expect(store.hasTranslations).toBe(true);
+    it('clear() drops the bundle, the overrides and the override config', async () => {
+      store.load(bundle());
+      store.setTranslations('de-DE', { greeting: 'Hallo' });
+      store.setConfig({ locales: ['de-DE'], fallback: { default: 'de-DE' } });
+      store.clear();
+      expect(store.info).toBeNull();
+      await expect(store.getTranslationResource('de-DE')).rejects.toThrow();
     });
-  });
 
-  // ── getAvailableLocales ────────────────────────────────────────────
-
-  describe('getAvailableLocales', () => {
-    it('returns locales from i18n-info.json', async () => {
-      const appDir = createTempAppDir();
-      store.loadFromAppDir(appDir);
-
-      const locales = await store.getAvailableLocales();
-      expect(locales).toEqual(['en-US', 'fr-FR', 'ja-JP']);
+    it('getAvailableLocales lists the served config', async () => {
+      store.load(bundle());
+      expect(await store.getAvailableLocales()).toEqual(['en-US', 'fr-FR', 'ja-JP']);
     });
   });
 });

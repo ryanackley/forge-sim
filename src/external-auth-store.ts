@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type { ManifestAuthProvider, ManifestRemote } from './types.js';
 import type { ExternalAuthAccount, ThirdPartyToken } from './auth/credentials.js';
 import { getOAuthCallbackRegistry } from './auth/oauth-callback-registry.js';
+import { openBrowser } from './open-browser.js';
 
 // ── Provider Secrets Config ─────────────────────────────────────────────────
 
@@ -51,6 +52,12 @@ export async function saveProviderSecrets(appDir: string, secrets: ProviderSecre
 
 // ── ExternalAuthStore ───────────────────────────────────────────────────────
 
+/**
+ * What a stored token derives from (ExternalAuthStore.tokenOrigin): a token
+ * set directly, or the client secret an OAuth exchange used.
+ */
+export type TokenOrigin = ThirdPartyToken | { exchangedWith: string };
+
 export class ExternalAuthStore {
   /** Provider definitions from manifest */
   private providers = new Map<string, ManifestAuthProvider>();
@@ -60,6 +67,12 @@ export class ExternalAuthStore {
   private secrets = new Map<string, string>();
   /** Stored tokens keyed by provider key */
   private tokens = new Map<string, ThirdPartyToken>();
+  /**
+   * Where a token this store minted came from (tokenOrigin()): the client
+   * secret an OAuth exchange used, or the origin of the token a refresh
+   * replaced. A token set directly has no entry — it is its own origin.
+   */
+  private origins = new WeakMap<ThirdPartyToken, TokenOrigin>();
 
   /**
    * Hook for intercepting the auth URL instead of opening a browser.
@@ -106,6 +119,14 @@ export class ExternalAuthStore {
     return this.secrets.has(providerKey);
   }
 
+  /**
+   * Remove a provider's client secret (`sim.unloadAuth()` uses it to take
+   * back what `loadAuthFromEnv()` loaded).
+   */
+  removeSecret(providerKey: string): void {
+    this.secrets.delete(providerKey);
+  }
+
   // ── Token Management ────────────────────────────────────────────────
 
   /**
@@ -123,14 +144,34 @@ export class ExternalAuthStore {
   }
 
   /**
+   * The credential `token` derives from: the token itself when it was set
+   * directly (setToken), the token it was refreshed from — through any
+   * number of refreshes — or `{ exchangedWith }` for one an OAuth exchange
+   * minted with that client secret. `sim.unloadAuth()` uses it to take back
+   * a credential derived from one `loadAuthFromEnv()` loaded: a refresh or
+   * an exchange replaces the token object, so identity alone misses it.
+   */
+  tokenOrigin(token: ThirdPartyToken): TokenOrigin {
+    return this.origins.get(token) ?? token;
+  }
+
+  /**
    * Check if a provider has valid credentials.
+   */
+  /**
+   * Whether the stored token can be used: not expired, or expired but
+   * refreshable (a refresh token, the provider's client secret and a refresh
+   * remote are all present, which is exactly what `ensureValidToken()` needs
+   * to succeed). This is the one answer the runtime metadata, the real
+   * package's hasCredentials() and the seam all agree on, so an expired
+   * token that cannot be refreshed is "no credentials" everywhere rather
+   * than "has credentials" that then fails.
    */
   hasCredentials(providerKey: string, scopes?: string[]): boolean {
     const token = this.tokens.get(providerKey);
     if (!token) return false;
 
-    // Check expiry
-    if (token.expiresAt && Date.now() >= token.expiresAt) return false;
+    if (token.expiresAt && Date.now() >= token.expiresAt && !this.canRefresh(providerKey)) return false;
 
     // Check scopes if requested
     if (scopes && scopes.length > 0 && token.scopes) {
@@ -138,6 +179,15 @@ export class ExternalAuthStore {
     }
 
     return true;
+  }
+
+  /** Everything `refreshToken()` needs in order to succeed. */
+  canRefresh(providerKey: string): boolean {
+    const provider = this.providers.get(providerKey);
+    const token = this.tokens.get(providerKey);
+    if (!provider || !token?.refreshToken || !this.secrets.has(providerKey)) return false;
+    const refreshAction = provider.actions.refreshToken ?? provider.actions.exchange;
+    return this.remotes.has(refreshAction.remote);
   }
 
   /**
@@ -310,6 +360,7 @@ export class ExternalAuthStore {
       }
     }
 
+    this.origins.set(token, { exchangedWith: secret });
     this.tokens.set(providerKey, token);
     return token;
   }
@@ -367,6 +418,7 @@ export class ExternalAuthStore {
       expiresAt: expiresIn ? Date.now() + Number(expiresIn) * 1000 : existing.expiresAt,
     };
 
+    this.origins.set(updated, this.tokenOrigin(existing));
     this.tokens.set(providerKey, updated);
     return updated;
   }
@@ -425,7 +477,11 @@ export class ExternalAuthStore {
 
   /**
    * Run an interactive OAuth flow: opens the browser, waits for callback,
-   * exchanges code, stores token. Used by requestCredentials() at runtime.
+   * exchanges code, stores token. Reached from `forge-sim auth` and the
+   * Tools UI Providers tab — NOT from the app: real @forge/api's
+   * requestCredentials() always rejects with NeedsAuthenticationError (the
+   * frontend drives the prompt in production), and the app runs the real
+   * package here too.
    *
    * Dispatched through the shared OAuthCallbackRegistry — the dev server's
    * `/__tools/oauth/callback` route forwards incoming callbacks to the
@@ -474,7 +530,7 @@ export class ExternalAuthStore {
     if (this.onAuthUrl) {
       this.onAuthUrl(authUrl);
     } else {
-      openBrowserUrl(authUrl);
+      openBrowser(authUrl);
     }
 
     try {
@@ -514,9 +570,3 @@ function resolveField(obj: Record<string, any>, path: string): any {
   return current;
 }
 
-function openBrowserUrl(url: string): void {
-  const { exec } = require('node:child_process');
-  const cmd = process.platform === 'darwin' ? 'open' :
-    process.platform === 'win32' ? 'start' : 'xdg-open';
-  exec(`${cmd} "${url}"`);
-}

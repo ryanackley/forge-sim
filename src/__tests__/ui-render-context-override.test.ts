@@ -38,6 +38,13 @@ describe('sim.ui.render({ context }) — canonical top-level promotion', () => {
     await sim.stop();
   });
 
+  it('sets theme and permissions by default: a light host, and what the manifest grants (nothing here)', async () => {
+    await sim.ui.render('simple-panel');
+    const ctx = sim.ui.getContext('simple-panel')!;
+    expect(ctx.theme).toEqual({ colorMode: 'light', light: 'light', dark: 'dark', spacing: 'spacing' });
+    expect(ctx.permissions).toEqual({ scopes: [], external: {} });
+  });
+
   it('promotes accountId to the top-level ForgeContext field, not extension', async () => {
     await sim.ui.render('simple-panel', { context: { accountId: 'admin-001' } });
     const ctx = sim.ui.getContext('simple-panel')!;

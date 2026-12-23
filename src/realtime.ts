@@ -29,7 +29,11 @@ import {
   type ProductContextName,
   type RealtimeTokenPermission,
 } from './realtime-channel-key.js';
-import type { ProductContext } from './shims/product-context.js';
+// The real package exports the three enums but not their union
+// (out/realtime/index.d.ts re-exports Jira/Confluence/Bitbucket only; the
+// `ProductContext` alias lives in productContext.d.ts behind the exports map).
+import type { Jira, Confluence, Bitbucket } from '@forge/bridge/realtime';
+type ProductContext = Jira | Confluence | Bitbucket;
 
 export type { ProductContextName, RealtimeTokenPermission };
 
@@ -70,20 +74,15 @@ export interface PublishResult {
   errors?: RealtimeError[];
 }
 
+import type { ForgeFunctionType } from './function-registry.js';
+
 /**
  * What kind of invocation is currently executing.
  * Only 'resolver' invocations (frontend-originated) may use scoped publish() —
  * matching real Forge, where publish is only available from frontend
  * invocation context. Everything else must use publishGlobal().
  */
-export type InvocationKind =
-  | 'resolver'
-  | 'action'
-  | 'workflow'
-  | 'trigger'
-  | 'scheduledTrigger'
-  | 'webTrigger'
-  | 'consumer';
+export type InvocationKind = ForgeFunctionType;
 
 /** Ambient invocation context, provided by the simulator via AsyncLocalStorage. */
 export interface RealtimeInvocationContext {
@@ -356,6 +355,40 @@ export class SimulatedRealtime {
     }
     const key = globalChannelKey(channel, this.claimsOf(options));
     return this.addSubscriber(channel, key, callback, options);
+  }
+
+  /**
+   * Resolve the channel key a FRONTEND subscription should listen on.
+   *
+   * The browser bridge calls this over RPC instead of computing the key
+   * itself: the algorithm (and the token/override validation that precedes
+   * it) stays here, so a dev-mode subscribe and a headless/backend one key
+   * identically by construction, and the served bridge bundle carries none
+   * of it. Throws exactly where subscribe() would — the RPC rejection is the
+   * rejected Promise the docs promise for a bad channel or token.
+   */
+  resolveSubscriptionKey(
+    channel: string,
+    global: boolean,
+    options?: SubscriptionOptions,
+    moduleKey?: string | null,
+    extension?: Record<string, unknown> | null,
+  ): string {
+    const invalid = this.prevalidate(channel, options, 'subscribe');
+    if (invalid) {
+      this.logFn('warn', `realtime.subscribe("${channel}") rejected: ${invalid}`);
+      throw new Error(invalid);
+    }
+    if (global) return globalChannelKey(channel, this.claimsOf(options));
+    const key = channelKeyFor(moduleKey ?? null, channel, options?.contextOverrides, this.claimsOf(options), extension);
+    if (key === null) {
+      this.logFn(
+        'warn',
+        `realtime.subscribe("${channel}") called with no module context — scoped subscriptions need a rendered module.`,
+      );
+      throw new Error('Unauthorized request');
+    }
+    return key;
   }
 
   /**

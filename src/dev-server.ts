@@ -14,9 +14,15 @@
  */
 
 import { WebSocketServer, WebSocket } from 'ws';
+import { isLocalOrigin } from './local-origin.js';
 import { watch } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import type { ForgeDoc } from './ui/bridge.js';
+import { normalizeBridgeHeaders } from './ui/bridge.js';
+import { themeState, type ForgeColorMode } from './context.js';
+// What a frame's submit persists and which module a frame belongs to come
+// from the module-type registry (docs/reference/module-types.md).
+import { contextModuleKey, hostStateOf } from './module-types/index.js';
 import {
   getSeededUsers,
   getSeededUserByAccountId,
@@ -25,6 +31,12 @@ import {
 import type { ActingUser } from './seeded-users.js';
 
 // ── Types ───────────────────────────────────────────────────────────────
+
+/** The color mode a frame reports with getContext, if it reported a valid one. */
+function hostThemeColorMode(hostTheme: unknown): ForgeColorMode | null {
+  const mode = (hostTheme as { colorMode?: unknown } | null | undefined)?.colorMode;
+  return mode === 'light' || mode === 'dark' ? mode : null;
+}
 
 export interface DevServerOptions {
   /** WebSocket port (default: 5174) */
@@ -37,14 +49,31 @@ export interface DevServerOptions {
   strictPort?: boolean;
   /** App source directory to watch for changes */
   watchDir?: string;
+  /**
+   * Directory names (path segments relative to watchDir) the watcher ignores.
+   * Default: ['node_modules', 'dist']. Manual-packaging apps must drop 'dist'
+   * when app.package.path points there — the built output IS what redeploys
+   * (same semantics as `forge tunnel`, which watches the target directory).
+   */
+  watchIgnoreDirs?: string[];
   /** Debounce interval for file changes in ms (default: 300) */
   debounceMs?: number;
   /** Called when a file change is detected — should re-deploy and return new ForgeDoc */
   onFileChange?: (changedFile: string) => Promise<ForgeDoc | null>;
   /** ForgeSimulator instance — required for browser mode RPC (invoke, fetchProduct, etc.) */
   simulator?: import('./simulator.js').ForgeSimulator;
-  /** Simulated Forge context returned by getContext */
+  /**
+   * The context served when a request names no module the deployed manifest
+   * has (or there is no simulator): the startup module's.
+   */
   context?: Record<string, any>;
+  /**
+   * The session's placement options (`--issue`, `--project`, `--content`,
+   * `--space`, `--context`). Every module's context is built from these with
+   * the builder headless renders use, each flag reaching only the module
+   * types that have that placement.
+   */
+  renderContext?: import('./context.js').RenderContextOptions;
 }
 
 /**
@@ -56,11 +85,18 @@ export interface DevServerOptions {
  * 'listening' or 'error' event.
  *
  * Bound to loopback only: the bridge WS carries resolver invocations and
- * must never accept remote connections.
+ * must never accept remote connections. A page in the developer's browser
+ * connects from loopback too, so the Origin header is checked as well: the
+ * dev page (localhost or 127.0.0.1, any port) and non-browser clients (no
+ * Origin) are accepted; any other page is refused at the handshake.
  */
 function tryBindWebSocketServer(port: number): Promise<WebSocketServer | null> {
   return new Promise((resolve, reject) => {
-    const wss = new WebSocketServer({ port, host: '127.0.0.1' });
+    const wss = new WebSocketServer({
+      port,
+      host: '127.0.0.1',
+      verifyClient: ({ origin }: { origin: string }) => isLocalOrigin(origin),
+    });
     let settled = false;
     wss.once('listening', () => {
       if (settled) return;
@@ -127,6 +163,13 @@ export interface DevServer {
   /** Port the WebSocket bridge is actually listening on (may differ from
    *  the requested port if it was taken). */
   readonly port: number;
+  /**
+   * Forget the placements hydrated so far (the issue behind `--issue`, the
+   * content behind `--content`), so the next context is hydrated afresh.
+   * The server does this itself on a redeploy; callers do it when what the
+   * product API answers has changed under it (a mock file reload).
+   */
+  clearPlacementCache(): void;
   /** Shut down the server */
   close(): void;
 }
@@ -144,7 +187,6 @@ export type ServerEvent =
 export type ClientEvent =
   | { type: 'uiEvent'; requestId: string; handlerId: string; eventName: string; args: any[] }
   | { type: 'rpc'; requestId: string; method: string; params: any }
-  | { type: 'historyEvent'; action: string; location: any }
   | { type: 'ping' };
 
 // Keep the old name as an alias for backwards compat
@@ -194,10 +236,12 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
     port: requestedPort = 5174,
     strictPort = false,
     watchDir,
+    watchIgnoreDirs = ['node_modules', 'dist'],
     debounceMs = 300,
     onFileChange,
     simulator,
     context,
+    renderContext,
   } = options;
 
   const { wss, port: actualPort } = await bindWebSocketServer(requestedPort, strictPort);
@@ -212,13 +256,6 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
   let lastDoc: ForgeDoc | null = null;
   let lastRawDoc: ForgeDoc | null = null;
   let watcher: ReturnType<typeof watch> | null = null;
-
-  // ── Custom field value store (persists across view/edit tab switches) ──
-  const fieldValues = new Map<string, any>();
-
-  // ── Macro config store (persists across view/config tab switches) ─────
-  // Keyed by macro base key; value is the saved config object.
-  const macroConfigs = new Map<string, Record<string, any>>();
 
   // ── Realtime event push (backend → browser over WS) ────────────────
   if (simulator?.realtime) {
@@ -318,8 +355,17 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
   async function resolveModuleContext(
     reqModuleKey: string | undefined,
     contextOptions: Record<string, any> | undefined,
+    hostTheme?: unknown,
   ): Promise<any> {
     const ctx = await buildBaseModuleContext(reqModuleKey, contextOptions);
+    // The page is the host: its color mode (`?theme=`, the gear, the OS
+    // preference — src/bridge/hosts/browser/theme.ts) is what real Forge
+    // would report as context.theme, so it replaces the headless default
+    // whenever the frame says what it is showing.
+    const hostColorMode = hostThemeColorMode(hostTheme);
+    if (ctx && typeof ctx === 'object' && hostColorMode) {
+      ctx.theme = themeState(hostColorMode);
+    }
     // Acting-user override. `productApi.currentUser` is the single source of
     // truth for "who am I" (see seeded-users.ts). Its accountId drives the
     // resolver context unless the caller supplied an explicit accountId via
@@ -343,6 +389,11 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
     return ctx;
   }
 
+  // Placements hydrated this session. Every getContext and every invoke
+  // builds a context, and a connected site answers a hydration in about
+  // 200 ms; a mock answers in microseconds, so this is for the former.
+  const placementCache: import('./context.js').PlacementCache = new Map();
+
   async function buildBaseModuleContext(
     reqModuleKey: string | undefined,
     contextOptions: Record<string, any> | undefined,
@@ -355,35 +406,33 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       const manifest = simulator.getManifest?.();
       const mod = manifest?.uiModules.find((m: any) => m.key === reqModuleKey);
       const moduleType = mod?.type ?? 'jira:issuePanel';
-      return buildForgeContext(simulator, reqModuleKey ?? 'sim-module', moduleType, contextOptions);
+      return buildForgeContext(simulator, reqModuleKey ?? 'sim-module', moduleType, contextOptions, placementCache);
     }
 
-    // If the client sent a moduleKey, rebuild context for that module
-    if (reqModuleKey && context) {
-      const ctx = { ...context, moduleKey: reqModuleKey, extension: { ...context.extension } };
-      // Inject stored field value for custom field modules
-      const cfBaseKey = reqModuleKey.replace(/--(?:view|edit)$/, '');
-      if (cfBaseKey !== reqModuleKey && fieldValues.has(cfBaseKey)) {
-        ctx.extension.fieldValue = fieldValues.get(cfBaseKey);
+    // A module the manifest has gets its own context, built the way a
+    // headless render of it would be: its type's placement and defaults, the
+    // session's flags where its type has that placement, and whatever a
+    // frame submitted for it (a field value, a macro config, a gadget
+    // configuration) read from the UI host's store. Nothing is copied from
+    // another module's context.
+    if (reqModuleKey && simulator) {
+      const reqModule = simulator.getManifest?.()?.uiModules.find((m) => m.key === reqModuleKey);
+      if (reqModule) {
+        const { buildForgeContext, renderOptionsForPlacement } = await import('./context.js');
+        return buildForgeContext(
+          simulator, reqModuleKey, reqModule.type,
+          renderOptionsForPlacement(renderContext, reqModule.type),
+          placementCache,
+        );
       }
-      // Inject stored config for macro modules. Two key shapes:
-      //   - Custom config sub-modules:  "<base>--view" / "<base>--config"
-      //     → strip the suffix to find the base key
-      //   - Inline config:              flat "<key>" with stored config
-      const macroBaseKey = reqModuleKey.replace(/--(?:view|config)$/, '');
-      if (macroConfigs.has(macroBaseKey)) {
-        ctx.extension.config = macroConfigs.get(macroBaseKey);
-      } else if (macroConfigs.has(reqModuleKey)) {
-        ctx.extension.config = macroConfigs.get(reqModuleKey);
-      }
-      return ctx;
     }
 
-    // Fall back to the default context passed at startup
-    if (context) return context;
+    // Fall back to the default context passed at startup — a copy, since the
+    // caller stamps per-frame fields (theme, acting user) onto what it gets.
+    if (context) return { ...context, ...(reqModuleKey ? { moduleKey: reqModuleKey } : {}), extension: { ...context.extension } };
     const { buildDefaultContext } = await import('./context.js');
     const account = simulator?.productApi.connectedAccount;
-    return buildDefaultContext(reqModuleKey ?? 'sim-module', undefined, account);
+    return buildDefaultContext(reqModuleKey ?? 'sim-module', undefined, account, undefined, simulator?.getManifest());
   }
 
   async function handleRpc(method: string, params: any): Promise<any> {
@@ -415,17 +464,18 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
         const endpointKey = moduleKey ? simulator.resolveModuleEndpoint(moduleKey) : undefined;
         // Look up module type for FIT claims
         const moduleType = moduleKey ? simulator.getModuleType(moduleKey) : undefined;
-        return simulator.remotes.invokeFromBridge({ path, method, headers, body, endpointKey, moduleKey, moduleType });
+        return simulator.remotes.invokeFromBridge({ path, method, headers: normalizeBridgeHeaders(headers), body, endpointKey, moduleKey, moduleType });
       }
 
       case 'fetchRemote': {
         const { remoteKey, fetchRequestInit } = params;
         // path can come as a top-level param (renderer shim) or inside fetchRequestInit (real @forge/bridge)
         const path = params.path ?? fetchRequestInit?.path ?? '/';
+        // Real @forge/bridge ships headers as [name, value] pairs; normalize.
         const response = await simulator.remotes.request(remoteKey, {
           path,
           method: fetchRequestInit?.method,
-          headers: fetchRequestInit?.headers,
+          headers: normalizeBridgeHeaders(fetchRequestInit?.headers),
           body: fetchRequestInit?.body,
         });
         return {
@@ -440,7 +490,7 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
         const { product, restPath, fetchRequestInit } = params;
         const response = await simulator.productApi.request(product, restPath, {
           method: fetchRequestInit?.method,
-          headers: fetchRequestInit?.headers,
+          headers: normalizeBridgeHeaders(fetchRequestInit?.headers),
           body: fetchRequestInit?.body,
         });
         return {
@@ -452,8 +502,8 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
       }
 
       case 'getContext': {
-        const { moduleKey: reqModuleKey, contextOptions } = params ?? {};
-        return resolveModuleContext(reqModuleKey, contextOptions);
+        const { moduleKey: reqModuleKey, contextOptions, hostTheme } = params ?? {};
+        return resolveModuleContext(reqModuleKey, contextOptions, hostTheme);
       }
 
       case 'viewSubmit': {
@@ -463,71 +513,44 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
           ? 'macroConfig'
           : 'view';
 
-        // For custom field edit modules, store the submitted value
-        if (submitModuleKey && submitModuleKey.endsWith('--edit')) {
-          const baseKey = submitModuleKey.replace(/--edit$/, '');
-          const submittedValue = params?.payload;
-          fieldValues.set(baseKey, submittedValue);
-          console.log(`[dev-server] Custom field "${baseKey}" updated:`, submittedValue);
-          // Broadcast to clients viewing this custom field (view or edit sub-modules, or the parent page)
+        // A frame whose entry point writes host state (a custom field's edit
+        // frame, a macro's config frame) submits the value the host stores:
+        // every later getContext for the module reports it. Other submits
+        // stay events. The inline macro config form has no frame of its own:
+        // the bridge tags its submit, and the flat module is its own config
+        // entry point. docs/reference/module-types.md § Host state
+        const submitModule = submitModuleKey
+          ? simulator?.getManifest?.()?.uiModules.find((m) => m.key === submitModuleKey)
+          : undefined;
+        let update: { manifestKey: string; key: string; value: unknown } | undefined;
+        if (submitModule && simulator) {
+          const spec = hostStateOf(submitModule.type);
+          const manifestKey = submitModule.manifestKey ?? submitModule.key;
+          if (spec && submitModule.viewMode === spec.writtenBy) {
+            // The scope (an issue, a gadget id) is read off the context the
+            // frame itself was served.
+            const frameCtx = await resolveModuleContext(submitModuleKey, params?.contextOptions);
+            update = simulator.ui.recordFrameSubmit(submitModule.key, params?.payload, frameCtx?.extension);
+          } else if (spec && submitTree === 'macroConfig' && submitModule.inlineMacroConfig === true) {
+            const value = params?.payload && typeof params.payload === 'object' ? params.payload : {};
+            simulator.ui.setHostState(manifestKey, spec.scope({}), value);
+            update = { manifestKey, key: spec.key, value };
+          }
+        }
+        if (update) {
+          console.log(`[dev-server] "${update.manifestKey}" ${update.key} updated:`, update.value);
+          // Tell the pages showing this module (its frames and the parent
+          // page, which has no module key) so the view reloads with it.
+          const manifest = simulator?.getManifest?.();
           for (const client of clients) {
             if (client.readyState !== WebSocket.OPEN) continue;
             const clientKey = clientModuleKeys.get(client);
-            // Send to clients viewing this field's view/edit or unidentified clients (parent pages)
-            if (!clientKey || clientKey.startsWith(baseKey)) {
+            if (!clientKey || contextModuleKey(manifest, clientKey) === update.manifestKey) {
               client.send(JSON.stringify({
-                type: 'fieldValueUpdate',
-                fieldKey: baseKey,
-                value: submittedValue,
-              }));
-            }
-          }
-        }
-
-        // Decide whether this is a macro config save:
-        //   1. Custom-config sub-module → key ends in --config
-        //   2. Inline config → flat key + bridge tagged it as 'macroConfig'
-        let macroBaseKey: string | undefined;
-        if (submitModuleKey && submitModuleKey.endsWith('--config')) {
-          macroBaseKey = submitModuleKey.replace(/--config$/, '');
-        } else if (submitModuleKey && submitTree === 'macroConfig' && simulator) {
-          // Look up the manifest to confirm it's an inline-config macro
-          const manifest = simulator.getManifest?.();
-          const mod = manifest?.uiModules.find((m: any) => m.key === submitModuleKey);
-          if (mod && mod.type === 'macro' && mod.inlineMacroConfig === true) {
-            macroBaseKey = submitModuleKey;
-          }
-        }
-
-        if (macroBaseKey) {
-          // Two macro-config submit shapes, per the Forge macro config API:
-          //   1. Custom-config sub-module: the app calls
-          //      view.submit({ config: {...}, body?, keepEditing? }). The macro
-          //      config VALUE is payload.config — the top-level `config` key is
-          //      the documented wrapper. Storing the whole payload double-nests
-          //      it, so useConfig() / context.extension.config reads back
-          //      { config: {...} } instead of the fields. Unwrap it.
-          //   2. Inline config (our platform Save button): submits the harvested
-          //      flat field-value map directly — no wrapper to unwrap.
-          const rawPayload = (params?.payload && typeof params.payload === 'object')
-            ? (params.payload as Record<string, any>)
-            : {};
-          const isCustomConfigSubmodule = !!submitModuleKey?.endsWith('--config');
-          const submittedConfig = isCustomConfigSubmodule
-            ? (rawPayload.config && typeof rawPayload.config === 'object' ? rawPayload.config : {})
-            : rawPayload;
-          macroConfigs.set(macroBaseKey, submittedConfig);
-          console.log(`[dev-server] Macro "${macroBaseKey}" config updated:`, submittedConfig);
-          // Broadcast to clients viewing this macro (view/config sub-modules,
-          // the parent page, or the inline-config iframe itself)
-          for (const client of clients) {
-            if (client.readyState !== WebSocket.OPEN) continue;
-            const clientKey = clientModuleKeys.get(client);
-            if (!clientKey || clientKey.startsWith(macroBaseKey)) {
-              client.send(JSON.stringify({
-                type: 'macroConfigUpdate',
-                macroKey: macroBaseKey,
-                config: submittedConfig,
+                type: 'hostStateUpdate',
+                moduleKey: update.manifestKey,
+                key: update.key,
+                value: update.value,
               }));
             }
           }
@@ -552,6 +575,32 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
         console.log(`[dev-server] Event: ${params?.event}`, params?.payload);
         return;
 
+      // ── Dashboard refresh (gear menu on a gadget's page) ──────────────
+      // `gadget` names the gadget whose own refresh button was pressed;
+      // without it the dashboard's was. The registry plans what Jira does
+      // (reload the gadgets on default behaviour, send the event on behalf
+      // of the ones that set `refreshable: false`); every frame gets the
+      // plan and acts on its own key. docs/reference/module-types.md
+      case 'gadgetRefresh': {
+        const gadget: string | undefined = typeof params?.gadget === 'string' ? params.gadget : undefined;
+        const manifest = simulator.getManifest?.();
+        const ids = new Map<string, string>();
+        if (gadget) {
+          const manifestKey = contextModuleKey(manifest, gadget);
+          const frame = manifest?.uiModules.find((m) => (m.manifestKey ?? m.key) === manifestKey);
+          const frameCtx = frame ? await resolveModuleContext(frame.key, params?.contextOptions) : undefined;
+          const id = frameCtx?.extension?.gadget?.id;
+          if (typeof id === 'string' || typeof id === 'number') ids.set(manifestKey, String(id));
+        }
+        const plan = simulator.ui.planGadgetRefresh(gadget, (manifestKey) => ids.get(manifestKey));
+        console.log(`[dev-server] Dashboard refresh (${gadget ? `gadget "${gadget}"` : 'dashboard'}):`, plan);
+        const push = JSON.stringify({ type: 'gadgetRefresh', ...plan });
+        for (const client of clients) {
+          if (client.readyState === WebSocket.OPEN) client.send(push);
+        }
+        return plan;
+      }
+
       case 'realtimePublish': {
         const { channel, payload, global: isGlobal, moduleKey, options, contextOptions } = params;
         if (isGlobal) {
@@ -562,6 +611,23 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
           const ctx = await resolveModuleContext(moduleKey, contextOptions);
           return simulator.realtime.publishFromBridge(channel, payload, moduleKey ?? null, options, ctx?.extension ?? null);
         }
+      }
+
+      case 'realtimeSubscribe': {
+        // The browser subscribes by asking US for the channel key, then
+        // filters the realtime push stream on it. Keeping the key algorithm
+        // server-side means dev mode and headless cannot disagree, and the
+        // served bridge bundle needs no part of it.
+        const { channel, global: isGlobal, options, moduleKey, contextOptions } = params;
+        const ctx = isGlobal ? null : await resolveModuleContext(moduleKey, contextOptions);
+        const channelKey = simulator.realtime.resolveSubscriptionKey(
+          channel,
+          !!isGlobal,
+          options,
+          moduleKey ?? null,
+          ctx?.extension ?? null,
+        );
+        return { channelKey };
       }
 
       // ── "Acting as" user switcher (gear menu) ─────────────────────────
@@ -692,73 +758,10 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
 
   // ── Client event handling ───────────────────────────────────────────
 
-  // ── History WS proxy (headless/MCP mode only) ───────────────────
-  // In the normal dev server flow, both UIKit and Custom UI app code runs
-  // in the browser, so createHistory uses window.history directly (no WS needed).
-  // This WS proxy is only used when the server-side bridge (ui/bridge.ts)
-  // handles createHistory in headless/MCP mode without a browser.
-
-  let historyRequestCounter = 0;
-  const historyPendingRequests = new Map<string, { resolve: (v: any) => void; reject: (e: any) => void }>();
-
-  // Wire up the history WS sender (lazy — only loads bridge if history is used)
-  let historyBridgeWired = false;
-  function ensureHistoryBridge() {
-    if (historyBridgeWired) return;
-    historyBridgeWired = true;
-    import('./ui/bridge.js').then(({ setHistoryWsSender }) => {
-      setHistoryWsSender(async (cmd: string, data: any) => {
-        const client = [...clients].find(c => c.readyState === WebSocket.OPEN);
-        if (!client) {
-          console.warn(`[dev-server] No browser connected for ${cmd}`);
-          return;
-        }
-        const requestId = `hist-${++historyRequestCounter}`;
-        return new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            historyPendingRequests.delete(requestId);
-            reject(new Error(`History command timeout: ${cmd}`));
-          }, 5000);
-          historyPendingRequests.set(requestId, {
-            resolve: (v) => { clearTimeout(timeout); resolve(v); },
-            reject: (e) => { clearTimeout(timeout); reject(e); },
-          });
-          client.send(JSON.stringify({ type: 'historyCommand', requestId, cmd, data }));
-        });
-      });
-    });
-  }
-
-  // Eagerly wire it if a simulator is connected (UIKit mode)
-  if (simulator) ensureHistoryBridge();
-
-  async function notifyHistoryFromBrowser(action: string, location: any) {
-    const { notifyHistoryListeners } = await import('./ui/bridge.js');
-    notifyHistoryListeners(action, location);
-  }
-
   async function handleClientEvent(event: ClientEvent, ws: WebSocket) {
     if (event.type === 'ping') return;
 
     // (forgeEvent relay removed — events now use postMessage between iframes)
-
-    // ── History events from browser (popstate → server) ─────────────
-    if (event.type === 'historyEvent') {
-      notifyHistoryFromBrowser(event.action, event.location);
-      return;
-    }
-
-    // ── History command acknowledgements (browser → server) ──────────
-    if ((event as any).type === 'historyAck') {
-      const { requestId, location, action } = event as any;
-      const pending = historyPendingRequests.get(requestId);
-      if (pending) {
-        historyPendingRequests.delete(requestId);
-        notifyHistoryFromBrowser(action, location);
-        pending.resolve(undefined);
-      }
-      return;
-    }
 
     // ── RPC from browser bridge shim ────────────────────────────────
     if (event.type === 'rpc') {
@@ -890,9 +893,14 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
   if (watchDir) {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
+    // Segment-based ignore — the old substring test (`filename.includes('dist')`)
+    // also swallowed files like `redistribute.ts`, and couldn't be disabled for
+    // manual-packaging apps whose package path IS dist/.
+    const ignoredSegments = new Set(watchIgnoreDirs);
     watcher = watch(watchDir, { recursive: true }, (eventType, filename) => {
       if (!filename) return;
-      if (filename.includes('node_modules') || filename.includes('dist') || filename.startsWith('.')) return;
+      const segments = filename.split(/[\\/]/);
+      if (segments.some((s) => ignoredSegments.has(s)) || filename.startsWith('.')) return;
 
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(async () => {
@@ -904,6 +912,8 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
 
         // Clear function registry — old handlers are stale after re-deploy
         fnRegistry.clear();
+        // A redeploy is the developer's "start over": hydrate again.
+        placementCache.clear();
 
         if (onFileChange) {
           try {
@@ -939,6 +949,7 @@ export async function createDevServer(options: DevServerOptions = {}): Promise<D
     sendEvent,
     get clientCount() { return clients.size; },
     port: actualPort,
+    clearPlacementCache: () => placementCache.clear(),
     close,
   };
 }

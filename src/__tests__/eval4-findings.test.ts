@@ -24,6 +24,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { linkNodeModules } from './helpers/scratch-app.js';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +44,9 @@ function makeApp(files: Record<string, string>): string {
     mkdirSync(join(full, '..'), { recursive: true });
     writeFileSync(full, content);
   }
+  // A scratch app resolves only from its own node_modules chain, as on
+  // forge deploy: give it an install.
+  linkNodeModules(dir);
   tempDirs.push(dir);
   return dir;
 }
@@ -158,12 +162,12 @@ describe('F3: @forge/events 1.x consumer shape', () => {
 
   const V1_HANDLER = `
 import Resolver from '@forge/resolver';
-import { storage } from '@forge/api';
+import { kvs } from '@forge/kvs';
 
 const resolver = new Resolver();
 
 resolver.define('processEvent', async ({ payload, context }) => {
-  await storage.set('v1-received', {
+  await kvs.set('v1-received', {
     payload,
     hasJobId: typeof context?.jobId === 'string',
   });

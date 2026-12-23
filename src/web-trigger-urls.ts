@@ -18,15 +18,29 @@
  * When the dev server is running (globalThis.__forgeSim_devPort__ set),
  * generated URLs point at localhost so they are actually invokable:
  *   http://localhost:<port>/x1/<id>  (or /public/<id> for v2)
+ *
+ * "The web trigger URL is stable for each combination of: module key, app,
+ * site, Atlassian app, Forge environment" (web-trigger-api reference), so
+ * the host UUID derives from the app id and the ids survive a dev-server
+ * restart through dumpAll()/restoreAll() (src/persistence.ts).
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ManifestWebTrigger } from './manifest.js';
 
 export interface WebTriggerUrlRecord {
   id: string;
   moduleKey: string;
-  url: string;
+}
+
+export interface WebTriggerUrlDump {
+  urls: WebTriggerUrlRecord[];
+}
+
+/** A UUID-shaped host derived from the app id, the same on every boot. */
+function hostUuidFor(appId: string): string {
+  const h = createHash('sha256').update(`forge-sim-web-trigger-host:${appId}`).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 /** Real @forge/api's ID-extraction regex, verbatim. */
@@ -37,11 +51,18 @@ export class WebTriggerUrlRegistry {
   private modules = new Map<string, ManifestWebTrigger>();
   /** id → active URL record */
   private urls = new Map<string, WebTriggerUrlRecord>();
-  /** Stable fake app host UUID (one per registry, like one per installation) */
-  private readonly hostUuid = randomUUID();
+  /**
+   * Fake app host UUID: derived from the app id once a manifest names one
+   * (stable across boots and simulators), random until then.
+   */
+  private hostUuid: string = randomUUID();
 
-  /** Register web trigger modules from a parsed manifest (called on deploy). */
-  registerModules(triggers: ManifestWebTrigger[]): void {
+  /**
+   * Register web trigger modules from a parsed manifest (called on deploy).
+   * `appId` (the manifest's `app.id`) fixes the URL host.
+   */
+  registerModules(triggers: ManifestWebTrigger[], appId?: string): void {
+    if (appId) this.hostUuid = hostUuidFor(appId);
     this.modules.clear();
     for (const t of triggers) this.modules.set(t.key, t);
     // Drop URLs whose module no longer exists after redeploy
@@ -85,14 +106,13 @@ export class WebTriggerUrlRegistry {
 
     if (!forceCreate) {
       for (const rec of this.urls.values()) {
-        if (rec.moduleKey === webTriggerModuleKey) return rec.url;
+        if (rec.moduleKey === webTriggerModuleKey) return this.buildUrl(trigger, rec.id);
       }
     }
 
     const id = randomUUID().replace(/-/g, '');
-    const url = this.buildUrl(trigger, id);
-    this.urls.set(id, { id, moduleKey: webTriggerModuleKey, url });
-    return url;
+    this.urls.set(id, { id, moduleKey: webTriggerModuleKey });
+    return this.buildUrl(trigger, id);
   }
 
   /**
@@ -117,8 +137,31 @@ export class WebTriggerUrlRegistry {
    * Mirrors real queryUrls (fetch all, filter client-side).
    */
   async queryUrls(moduleKey?: string): Promise<Array<{ moduleKey: string; url: string }>> {
-    const all = [...this.urls.values()].map((r) => ({ moduleKey: r.moduleKey, url: r.url }));
+    const all: Array<{ moduleKey: string; url: string }> = [];
+    for (const r of this.urls.values()) {
+      const trigger = this.modules.get(r.moduleKey);
+      if (trigger) all.push({ moduleKey: r.moduleKey, url: this.buildUrl(trigger, r.id) });
+    }
     return moduleKey ? all.filter((r) => r.moduleKey === moduleKey) : all;
+  }
+
+  // ── Persistence ────────────────────────────────────────────────────
+
+  /** The URL ids, for persistence: the host is derived, the modules come from the manifest. */
+  dumpAll(): WebTriggerUrlDump {
+    return { urls: [...this.urls.values()].map((r) => ({ id: r.id, moduleKey: r.moduleKey })) };
+  }
+
+  /**
+   * Restore URL ids. Safe before the manifest is loaded: registerModules()
+   * later drops any whose module no longer exists.
+   */
+  restoreAll(dump: WebTriggerUrlDump): void {
+    for (const r of dump?.urls ?? []) {
+      if (typeof r?.id === 'string' && typeof r.moduleKey === 'string') {
+        this.urls.set(r.id, { id: r.id, moduleKey: r.moduleKey });
+      }
+    }
   }
 
   /** Clear all state (simulator reset). */

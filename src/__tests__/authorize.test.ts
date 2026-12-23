@@ -22,8 +22,9 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createRequire } from 'node:module';
 import { createSimulator, ForgeSimulator } from '../simulator.js';
-import { authorize } from '../shims/forge-api.js';
-import Resolver from '../shims/forge-resolver.js';
+import { installForgeRuntime } from '../runtime/forge-runtime.js';
+import { authorize } from '@forge/api';
+import Resolver from '@forge/resolver';
 import {
   API_ISSUES_PERMISSIONS_MAP,
   API_PROJECTS_PERMISSIONS_MAP,
@@ -111,8 +112,10 @@ describe('authorize() builders', () => {
     it('no-account error message matches what real authorize() throws, byte-for-byte', () => {
       // Force the REAL @forge/api authorize() down its throw path by
       // temporarily replacing the runtime global with one that has no aaid.
+      // Assignment is the documented escape hatch: it swaps the live getter
+      // for the assigned value. Restoring a SAVED SNAPSHOT would leave a
+      // stale data property, so re-arm the live view instead.
       const realApi = require('@forge/api');
-      const saved = (global as any).__forge_runtime__;
       (global as any).__forge_runtime__ = {};
       try {
         let realMessage: string | undefined;
@@ -124,7 +127,7 @@ describe('authorize() builders', () => {
         expect(realMessage).toBeDefined();
         expect(AUTHORIZE_NO_ACCOUNT_ERROR).toBe(realMessage);
       } finally {
-        (global as any).__forge_runtime__ = saved;
+        installForgeRuntime(sim);
       }
     });
   });
@@ -302,6 +305,7 @@ describe('authorize() builders', () => {
       resolver.define('checkPerms', async () => {
         return authorize().onJiraIssue(10001).canEdit();
       });
+      sim.resolver.registerDispatch('perms-fn', resolver.getDefinitions());
 
       await sim.invoke('checkPerms', {}, { context: { accountId: 'alice' } });
       expect(captured[0].accountId).toBe('alice');

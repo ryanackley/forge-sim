@@ -14,6 +14,7 @@ import {
   CRITICAL_TS_ERROR_CODES,
   JS_ADVISORY_CODES,
   type TypeCheckError,
+  unresolvedForgeImportNote,
 } from '../type-checker.js';
 
 const TEST_DIR = join(tmpdir(), 'forge-sim-tc-test-' + Date.now());
@@ -159,28 +160,36 @@ describe('filterJsAdvisoryErrors', () => {
     expect(errors).toEqual([]);
   });
 
-  // eval-4 F8: apps without @forge/* installed locally still run under
-  // forge-sim (loader hooks shim the imports), so TS2307 against @forge/*
-  // specifiers is pure noise on a working deploy — 10 of them, in the eval.
-  it('suppresses TS2307 for @forge/* specifiers when app has no tsconfig (eval-4 F8)', () => {
+  // An @forge/* package the app has not installed fails the deploy, which
+  // names the package once and the npm install to run. tsc would add one
+  // TS2307 per import line on top.
+  it('suppresses TS2307 for @forge/* specifiers when app has no tsconfig', () => {
     const errs: TypeCheckError[] = [
       { file: 'src/index.js', line: 1, column: 1, code: 'TS2307', message: "Cannot find module '@forge/api' or its corresponding type declarations." },
       { file: 'src/consumer.js', line: 2, column: 1, code: 'TS2307', message: "Cannot find module '@forge/kvs' or its corresponding type declarations." },
       { file: 'src/index.js', line: 5, column: 10, code: 'TS2307', message: "Cannot find module './missing.js'" },
     ];
-    const { errors, suppressed, shimSuppressed } = filterJsAdvisoryErrors(errs, false);
-    expect(shimSuppressed).toBe(2);
+    const { errors, suppressed, forgeImportSuppressed } = filterJsAdvisoryErrors(errs, false);
+    expect(forgeImportSuppressed).toBe(2);
     expect(suppressed).toBe(0);
     // Real resolution failures (relative imports, non-@forge packages) stay
     expect(errors).toEqual([errs[2]]);
+  });
+
+  it('says why they were left out, and does not claim the import will work', () => {
+    const note = unresolvedForgeImportNote(2);
+    expect(note).toContain('2 "Cannot find module \'@forge/...\'" diagnostic(s)');
+    expect(note).toContain('npm install');
+    // No shim remains: a missing package is a deploy error.
+    expect(note).not.toMatch(/shim/i);
   });
 
   it('keeps @forge/* TS2307 when the app has its own tsconfig (opted in)', () => {
     const errs: TypeCheckError[] = [
       { file: 'src/index.ts', line: 1, column: 1, code: 'TS2307', message: "Cannot find module '@forge/api' or its corresponding type declarations." },
     ];
-    const { errors, shimSuppressed } = filterJsAdvisoryErrors(errs, true);
-    expect(shimSuppressed).toBe(0);
+    const { errors, forgeImportSuppressed } = filterJsAdvisoryErrors(errs, true);
+    expect(forgeImportSuppressed).toBe(0);
     expect(errors).toEqual(errs);
   });
 
@@ -188,8 +197,8 @@ describe('filterJsAdvisoryErrors', () => {
     const errs: TypeCheckError[] = [
       { file: 'src/index.ts', line: 1, column: 1, code: 'TS2307', message: "Cannot find module '@forge/resolver' or its corresponding type declarations." },
     ];
-    const { errors, shimSuppressed } = filterJsAdvisoryErrors(errs, false);
-    expect(shimSuppressed).toBe(1);
+    const { errors, forgeImportSuppressed } = filterJsAdvisoryErrors(errs, false);
+    expect(forgeImportSuppressed).toBe(1);
     expect(errors).toEqual([]);
   });
 });

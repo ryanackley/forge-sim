@@ -12,7 +12,7 @@
 
 import { describe, it, expect, afterAll } from 'vitest';
 import { createSimulator, type ForgeSimulator } from '../simulator.js';
-import { dumpDatabase, escapeSqlValue } from '../sql-dump.js';
+import { dumpDatabase, escapeSqlValue, splitDumpStatements, DUMP_HEADER } from '../sql-dump.js';
 
 describe('escapeSqlValue', () => {
   it('maps null and undefined to NULL', () => {
@@ -39,6 +39,34 @@ describe('escapeSqlValue', () => {
     // SqlString backslash-escapes double quotes — valid MySQL string syntax.
     expect(escapeSqlValue({ a: 1 })).toBe("'{\\\"a\\\":1}'");
     expect(escapeSqlValue([1, 'two'])).toBe("'[1,\\\"two\\\"]'");
+  });
+});
+
+describe('splitDumpStatements', () => {
+  it('splits on a line ending in `;`, skipping the header, comments and blank lines', () => {
+    const text = [
+      DUMP_HEADER,
+      '',
+      'DROP TABLE IF EXISTS `t`;',
+      'CREATE TABLE `t` (',
+      '  `id` int NOT NULL',
+      ') ENGINE=InnoDB;',
+      '-- a comment between statements',
+      "INSERT INTO `t` (`id`, `s`) VALUES",
+      "(1, 'semi;colon'),",
+      "(2, 'line\\nbreak; still one literal');",
+      '',
+    ].join('\n');
+    expect(splitDumpStatements(text)).toEqual([
+      'DROP TABLE IF EXISTS `t`;',
+      'CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;',
+      "INSERT INTO `t` (`id`, `s`) VALUES\n(1, 'semi;colon'),\n(2, 'line\\nbreak; still one literal');",
+    ]);
+  });
+
+  it('keeps a trailing statement without a terminator and tolerates CRLF', () => {
+    expect(splitDumpStatements('SELECT 1;\r\nSELECT 2')).toEqual(['SELECT 1;', 'SELECT 2']);
+    expect(splitDumpStatements('')).toEqual([]);
   });
 });
 
@@ -69,7 +97,8 @@ describe('dumpDatabase (live MySQL)', () => {
     const config = sim.sql.getConnectionConfig()!;
     const dump = await dumpDatabase(config);
 
-    // Schema for both tables, DROP-guarded
+    // Schema for both tables, DROP-guarded, behind the format header
+    expect(dump.startsWith(DUMP_HEADER)).toBe(true);
     expect(dump).toContain('DROP TABLE IF EXISTS `tricky`;');
     expect(dump).toContain('CREATE TABLE `tricky`');
     expect(dump).toContain('DROP TABLE IF EXISTS `empty_table`;');

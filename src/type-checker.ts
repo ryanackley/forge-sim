@@ -66,14 +66,22 @@ export const JS_ADVISORY_CODES = new Set([
 const JS_FILE_RE = /\.(js|jsx|mjs|cjs)$/i;
 
 /**
- * TS2307 for an `@forge/*` specifier is a false positive under forge-sim:
- * the loader hooks shim those imports at runtime, so the app works without
- * the packages installed locally (eval-4 F8: 10 spurious "Cannot find
- * module '@forge/api'" errors on a working deploy). Only suppressed in
- * synthetic-config mode — an app with its own tsconfig opted into full
- * checking and would see the same diagnostic in its editor anyway.
+ * TS2307 for an `@forge/*` specifier means the package is not installed in
+ * the app. The deploy reports that itself, once per package and with the fix
+ * (`npm install`; see the "Could not resolve" message in src/deployer.ts),
+ * so the type checker leaves out its own copy, one per import line. Only in
+ * synthetic-config mode: an app with its own tsconfig opted into full
+ * checking and sees the same diagnostic in its editor anyway.
  */
-const FORGE_SHIM_UNRESOLVED_RE = /Cannot find module '@forge\//;
+const FORGE_IMPORT_UNRESOLVED_RE = /Cannot find module '@forge\//;
+
+/** The line printed when TS2307 diagnostics for `@forge/*` were left out. */
+export function unresolvedForgeImportNote(count: number): string {
+  return (
+    `  ℹ️  ${count} "Cannot find module '@forge/...'" diagnostic(s) left out. ` +
+    `The package is not installed in the app: the deploy fails on it and names the npm install to run.`
+  );
+}
 
 /**
  * Drop advisory diagnostics from plain-JS files when the app never opted
@@ -85,20 +93,20 @@ const FORGE_SHIM_UNRESOLVED_RE = /Cannot find module '@forge\//;
 export function filterJsAdvisoryErrors(
   errors: TypeCheckError[],
   hasOwnTsconfig: boolean
-): { errors: TypeCheckError[]; suppressed: number; shimSuppressed: number } {
-  if (hasOwnTsconfig) return { errors, suppressed: 0, shimSuppressed: 0 };
-  let shimSuppressed = 0;
+): { errors: TypeCheckError[]; suppressed: number; forgeImportSuppressed: number } {
+  if (hasOwnTsconfig) return { errors, suppressed: 0, forgeImportSuppressed: 0 };
+  let forgeImportSuppressed = 0;
   const kept = errors.filter(e => {
-    if (e.code === 'TS2307' && FORGE_SHIM_UNRESOLVED_RE.test(e.message)) {
-      shimSuppressed++;
+    if (e.code === 'TS2307' && FORGE_IMPORT_UNRESOLVED_RE.test(e.message)) {
+      forgeImportSuppressed++;
       return false;
     }
     return !(JS_ADVISORY_CODES.has(e.code) && JS_FILE_RE.test(e.file));
   });
   return {
     errors: kept,
-    suppressed: errors.length - kept.length - shimSuppressed,
-    shimSuppressed,
+    suppressed: errors.length - kept.length - forgeImportSuppressed,
+    forgeImportSuppressed,
   };
 }
 
@@ -281,18 +289,15 @@ export function typeCheck(appDir: string): TypeCheckError[] {
   } catch (err: any) {
     // tsc exits non-zero when there are errors; stdout contains the diagnostics
     const output = (err.stdout || '') + (err.stderr || '');
-    const { errors, suppressed, shimSuppressed } = filterJsAdvisoryErrors(parseTscOutput(output), hasOwnTsconfig);
+    const { errors, suppressed, forgeImportSuppressed } = filterJsAdvisoryErrors(parseTscOutput(output), hasOwnTsconfig);
     if (suppressed > 0) {
       console.log(
         `  ℹ️  ${suppressed} type-strictness diagnostic(s) in plain-JS files suppressed ` +
         `(only fixable with JSDoc annotations) — add a tsconfig.json to opt in`
       );
     }
-    if (shimSuppressed > 0) {
-      console.log(
-        `  ℹ️  ${shimSuppressed} "Cannot find module '@forge/...'" diagnostic(s) suppressed — ` +
-        `forge-sim shims these imports at runtime. Install the @forge/* packages for editor types.`
-      );
+    if (forgeImportSuppressed > 0) {
+      console.log(unresolvedForgeImportNote(forgeImportSuppressed));
     }
     return errors;
   }
@@ -404,7 +409,7 @@ export function startTypeCheckWatch(options: TypeCheckWatchOptions): TypeCheckWa
       // Parse all errors from this cycle's buffer
       const filtered = filterJsAdvisoryErrors(parseTscOutput(buffer), hasOwnTsconfig);
       errors = filtered.errors;
-      if ((filtered.suppressed > 0 || filtered.shimSuppressed > 0) && !loggedSuppression) {
+      if ((filtered.suppressed > 0 || filtered.forgeImportSuppressed > 0) && !loggedSuppression) {
         loggedSuppression = true;
         if (filtered.suppressed > 0) {
           console.log(
@@ -412,11 +417,8 @@ export function startTypeCheckWatch(options: TypeCheckWatchOptions): TypeCheckWa
             `(only fixable with JSDoc annotations) — add a tsconfig.json to opt in`
           );
         }
-        if (filtered.shimSuppressed > 0) {
-          console.log(
-            `  ℹ️  ${filtered.shimSuppressed} "Cannot find module '@forge/...'" diagnostic(s) suppressed — ` +
-            `forge-sim shims these imports at runtime. Install the @forge/* packages for editor types.`
-          );
+        if (filtered.forgeImportSuppressed > 0) {
+          console.log(unresolvedForgeImportNote(filtered.forgeImportSuppressed));
         }
       }
       const critical = filterCriticalErrors(errors);

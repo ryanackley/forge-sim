@@ -6,14 +6,16 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { setSimulator } from './shims/globals.js';
+import { randomUUID } from 'node:crypto';
+import { setSimulator, bindNewSimulator, unbindSimulator } from './shims/globals.js';
+import { runWithInvocationRuntime, type InvocationRuntimeInfo } from './runtime/forge-runtime.js';
 import { UnifiedKVS } from './kvs.js';
 import { SimulatedQueue } from './queue.js';
-import { SimulatedResolver } from './resolver.js';
-import { SimulatedProductApi, route } from './product-api.js';
+import { SimulatedResolver, type InvokeRoute } from './resolver.js';
+import { SimulatedProductApi } from './product-api.js';
 import { SimulatedForgeSQL, type ForgeSQLOptions } from './forge-sql.js';
-import { FunctionRegistry, type ForgeFunctionType } from './function-registry.js';
-import { parseManifest, parseManifestContent, type ParsedManifest } from './manifest.js';
+import { FunctionRegistry, functionTypeHasUser, type ForgeFunctionType } from './function-registry.js';
+import { parseManifest, parseManifestContent, contextModuleKey, type ParsedManifest } from './manifest.js';
 import {
   validateManifestContent,
   validateManifestFile,
@@ -38,16 +40,89 @@ import type { ManifestAction } from './manifest.js';
 
 // ── Forge Invocation Time Limits (seconds) ──────────────────────────────
 // Per https://developer.atlassian.com/platform/forge/limits-invocation/
+// ("Runtime seconds" rows) and the pre-uninstall module reference ("The
+// invocation will have a timeout of 55 seconds").
 const INVOCATION_LIMITS: Record<string, number> = {
-  resolver: 25,        // UI module resolvers (user-led)
-  trigger: 55,         // Event triggers
-  scheduledTrigger: 55, // Default; can be up to 900s with timeoutSeconds
-  consumer: 55,        // Async event consumers; default, up to 900s
-  webTrigger: 55,      // Web trigger handlers
-  action: 25,          // Rovo actions (user-led, same as resolvers)
-  workflow: 25,        // Workflow post-functions (treated as user-led)
-  remote: 5,           // Remote events (Forge Remote)
+  resolver: 25,         // user-led invocations
+  trigger: 55,          // product event triggers
+  scheduledTrigger: 55, // default; timeoutSeconds extends it up to 900
+  consumer: 55,         // async event consumers; default, up to 900 with timeoutSeconds
+  webTrigger: 55,       // "web trigger, action and rovo:agentConnector modules"
+  action: 55,           // Rovo actions, same row as web triggers
+  preUninstall: 55,     // pre-uninstall module reference
+  workflow: 25,         // workflow validators, conditions and post functions are user-led
+  customFieldValue: 25, // computed on a user's request
+  jqlFunction: 25,      // evaluated on a user's search
+  generic: 25,
+  remote: 5,            // events delivered to a Forge Remote
 };
+
+/**
+ * The runtime budget of an invocation, in seconds. `timeoutSeconds` on the
+ * function module "applies only to the scheduled triggers module and the
+ * consumer of an asynchronous event" (manifest reference, function module),
+ * valid range 1 to 900; every other kind keeps the limit of its kind.
+ */
+/**
+ * What a consumer delivery is attributed to: the consumer module's key and
+ * function (what `getAppContext()` reports) and the function's
+ * `timeoutSeconds` (its runtime budget). The deployer fills this from the
+ * manifest; a programmatic registration may leave it empty.
+ */
+export interface ConsumerRegistration {
+  functionKey?: string;
+  moduleKey?: string;
+  timeoutSeconds?: number;
+}
+
+/**
+ * The first argument a trigger function receives for `eventName`.
+ *
+ * Forge's payload names its event as `eventType`: every product event's
+ * payload table lists it, and so does a custom app event's
+ * (https://developer.atlassian.com/platform/forge/events-reference/app-events/).
+ * A handler subscribed to several events tells them apart by it, so a
+ * payload fired with only the fields a test cares about still carries it.
+ * The life cycle events are the exception: their documented payload has no
+ * `eventType` (https://developer.atlassian.com/platform/forge/events-reference/life-cycle/).
+ * `data` wins, so a caller can fire a payload exactly as it wrote it.
+ */
+export function triggerEventPayload(eventName: string, data: Record<string, unknown>): Record<string, unknown> {
+  if (eventName.startsWith('avi:forge:')) return { ...data };
+  return { eventType: eventName, ...data };
+}
+
+/**
+ * An invoke payload as the function receives it.
+ *
+ * On Forge the caller and the function are separate processes, and the
+ * payload crosses between them as JSON: a `Date` arrives as a string, a
+ * `Map` as `{}`, `NaN` as `null`, an `undefined` field not at all, and the
+ * function gets a copy it can change without touching the caller's object.
+ * The browser host sends the payload over its socket as JSON already; this
+ * gives an in-process invoke, from a test or from a headless render, the
+ * same thing. An absent payload stays absent.
+ */
+export function wireInvokePayload(functionKey: string, payload: unknown): unknown {
+  if (payload === undefined) return undefined;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(payload);
+  } catch (err) {
+    throw new Error(
+      `sim.invoke("${functionKey}"): the payload cannot be sent as JSON ` +
+      `(${err instanceof Error ? err.message : String(err)}). ` +
+      `On Forge an invoke payload reaches the function as JSON.`,
+    );
+  }
+  return text === undefined ? undefined : JSON.parse(text);
+}
+
+export function invocationBudgetSeconds(type: string, timeoutSeconds?: number): number {
+  const base = INVOCATION_LIMITS[type] ?? 25;
+  if (timeoutSeconds === undefined || (type !== 'scheduledTrigger' && type !== 'consumer')) return base;
+  return Math.min(900, Math.max(1, timeoutSeconds));
+}
 
 export class ForgeSimulator {
   readonly kvs: UnifiedKVS;
@@ -115,9 +190,12 @@ export class ForgeSimulator {
 
   /**
    * Resolver ownership: maps define()'d function key → manifest resolver function key (which module's resolver owns it)
-   * Used to scope function lookups to the correct module's resolver.
+   * Used to scope function lookups to the correct module's resolver. A key
+   * can belong to several functions: two functions bound to one handler
+   * (the same closure under two function keys), or two resolvers that both
+   * define it.
    */
-  private resolverOwnership = new Map<string, string>();
+  private resolverOwnership = new Map<string, Set<string>>();
 
   /**
    * Ambient invocation context — what kind of invocation is currently
@@ -135,14 +213,27 @@ export class ForgeSimulator {
     return this.invocationContextStorage.getStore() ?? null;
   }
 
-  /** Run fn inside an invocation context (all handler entry paths funnel through this). */
-  private runInInvocationContext<T>(ctx: RealtimeInvocationContext, fn: () => T): T {
-    return this.invocationContextStorage.run(ctx, fn);
+  /**
+   * Run fn inside an invocation context (all handler entry paths funnel
+   * through this). `info` is the per-invocation slice of the
+   * `global.__forge_runtime__` view — identity, time budget, trace ids —
+   * carried on its own AsyncLocalStorage in src/runtime/forge-runtime.ts.
+   */
+  private runInInvocationContext<T>(
+    ctx: RealtimeInvocationContext,
+    info: InvocationRuntimeInfo,
+    fn: () => T
+  ): T {
+    return this.invocationContextStorage.run(ctx, () => runWithInvocationRuntime(info, fn));
   }
 
   constructor(config?: SimulationConfig) {
     this.kvs = new UnifiedKVS();
-    this.queue = new SimulatedQueue({ mode: config?.queueMode ?? 'sequential' });
+    this.queue = new SimulatedQueue({
+      mode: config?.queueMode ?? 'sequential',
+      // A consumer is its own invocation, as the app: never the pusher's user.
+      consumerContext: () => this.buildFunctionContext('consumer'),
+    });
     // Resolver gets a callback so cold MCP invokes see the same default
     // context (notably accountId/cloudId/siteUrl) as the UI render path.
     // Fix for N3 — without this, cold invokes used sim-user-001 even when
@@ -206,8 +297,8 @@ export class ForgeSimulator {
       }
     }
 
-    // Auto-wire as the active global simulator
-    setSimulator(this);
+    // Auto-wire as the active global simulator (warns if another is live)
+    bindNewSimulator(this);
   }
 
   // ── Manifest Loading ────────────────────────────────────────────────────
@@ -245,43 +336,30 @@ export class ForgeSimulator {
       }
     }
 
-    // Clear previous routing state
-    this.moduleRouting.clear();
+    // No handler code is loaded on this path, so no definition has an owner.
     this.resolverOwnership.clear();
-
-    // Wire up consumers from manifest
-    for (const consumer of this.manifest.consumers) {
-      this.log('info', `Registered consumer "${consumer.key}" for queue "${consumer.queue}"`);
-    }
-
-    // Register module routing and log discovered modules
-    for (const ui of this.manifest.uiModules) {
-      this.log('info', `Found UI module: ${ui.type} "${ui.key}"`);
-      this.registerModuleRoute(ui.key, {
-        resolverFunctionKey: ui.resolverFunctionKey,
-        endpointKey: ui.endpointKey,
-        moduleType: ui.type,
-      });
-    }
-
-    // Wire up remotes from manifest
-    this.remotes.setManifest(this.manifest);
-    for (const [key, remote] of this.manifest.remotes) {
-      this.log('info', `Found remote: "${key}" → ${remote.baseUrl}`);
-    }
-    for (const [key, ep] of this.manifest.endpoints) {
-      this.log('info', `Found endpoint: "${key}" → remote "${ep.remote}"`);
-    }
-
-    // Wire up external auth providers from manifest
-    if (this.manifest.authProviders.size > 0) {
-      this.externalAuth.loadFromManifest(this.manifest.authProviders, this.manifest.remotes);
-      for (const [key, provider] of this.manifest.authProviders) {
-        this.log('info', `Found auth provider: "${key}" (${provider.name})`);
-      }
-    }
+    // One wiring for every way a manifest reaches the sim (module routing,
+    // web trigger modules, remotes, providers): the same as deploy()'s.
+    this.loadManifestData(this.manifest);
 
     return this.manifest;
+  }
+
+  /**
+   * The manifest's `providers.auth` become the runtime's external-auth
+   * metadata, which is what the real `withProvider()` is built from on every
+   * call (api/out/api/fetch.js:53-60: no entry, "Bad provider or missing
+   * config"). Every way a manifest reaches the sim goes through here, so
+   * `deploy()`, a redeploy, MCP and `forge-sim dev` all see the providers,
+   * and a redeploy that drops a provider drops it here too. Stored tokens
+   * are kept: a developer who authorized once stays authorized across
+   * redeploys, as on Forge.
+   */
+  private wireAuthProviders(manifest: ParsedManifest): void {
+    this.externalAuth.loadFromManifest(manifest.authProviders, manifest.remotes);
+    for (const [key, provider] of manifest.authProviders) {
+      this.log('info', `Found auth provider: "${key}" (${provider.name})`);
+    }
   }
 
   getManifest(): ParsedManifest | null {
@@ -299,16 +377,21 @@ export class ForgeSimulator {
     return this.appDir;
   }
 
-  /** Set the app directory (called by deployer). */
+  /**
+   * Set the app directory (called by deployer). Translations are not read
+   * from it: the i18n bundle is built from the manifest at deploy.
+   */
   setAppDir(dir: string): void {
     this.appDir = dir;
-    // Auto-load translations if the app has a __LOCALES__ directory
-    this.i18n.loadFromAppDir(dir);
+    this.ui.forgetResolvedResources();
   }
 
   loadManifestData(manifest: ParsedManifest): void {
     this.manifest = manifest;
     this.moduleRouting.clear();
+    // The file each module's resource resolved to came from the manifest
+    // this one replaces.
+    this.ui.forgetResolvedResources();
     // Do NOT clear resolverOwnership here. Ownership is populated from the
     // loaded handler code (deployer step 3), which this method never touches,
     // and deploy() calls loadManifestData AFTER registering ownership. Clearing
@@ -331,7 +414,10 @@ export class ForgeSimulator {
     for (const wt of manifest.webTriggers) {
       this.log('info', `Found web trigger: "${wt.key}" → function "${wt.functionKey}"`);
     }
-    this.webTriggerUrls.registerModules(manifest.webTriggers);
+    this.webTriggerUrls.registerModules(
+      manifest.webTriggers,
+      (manifest.raw.app as { id?: string } | undefined)?.id,
+    );
 
     // Wire up remotes with manifest data
     this.remotes.setManifest(manifest);
@@ -345,6 +431,8 @@ export class ForgeSimulator {
         this.log('info', `Found endpoint: "${key}" → remote "${ep.remote}"`);
       }
     }
+
+    this.wireAuthProviders(manifest);
   }
 
   /**
@@ -410,7 +498,20 @@ export class ForgeSimulator {
    * Register resolver ownership: a define()'d function key belongs to a manifest resolver.
    */
   registerResolverOwnership(definedKey: string, resolverFunctionKey: string): void {
-    this.resolverOwnership.set(definedKey, resolverFunctionKey);
+    let owners = this.resolverOwnership.get(definedKey);
+    if (!owners) this.resolverOwnership.set(definedKey, (owners = new Set()));
+    owners.add(resolverFunctionKey);
+  }
+
+  /**
+   * The resolver functions a definition key is reachable through: the
+   * manifest functions registered as its owners at deploy, plus any
+   * registered closure whose tag carries it.
+   */
+  private functionsDefining(functionKey: string): Set<string> {
+    const owners = new Set(this.resolverOwnership.get(functionKey) ?? []);
+    for (const fn of this.resolver.definingFunctions(functionKey)) owners.add(fn);
+    return owners;
   }
 
   /**
@@ -433,7 +534,9 @@ export class ForgeSimulator {
    * Returns the function key if valid, throws if not.
    */
   validateResolverAccess(functionKey: string, moduleKey?: string): void {
-    if (!moduleKey) return; // No module context — skip validation (backward compat)
+    // A module-less sim.invoke() is the test's own call, not a bridge invoke:
+    // there is no module whose resolver function to hold it to.
+    if (!moduleKey) return;
 
     const route = this.moduleRouting.get(moduleKey);
     if (!route) {
@@ -454,11 +557,14 @@ export class ForgeSimulator {
       );
     }
 
-    // Check that the function key belongs to this module's resolver
-    const owner = this.resolverOwnership.get(functionKey);
-    if (owner && owner !== route.resolverFunctionKey) {
+    // Check that the function key belongs to this module's resolver. A key
+    // several resolver functions define is fine when this module's own
+    // function is one of them.
+    const owners = this.functionsDefining(functionKey);
+    if (owners.size > 0 && !owners.has(route.resolverFunctionKey)) {
+      const named = [...owners].map((k) => `"${k}"`).join(', ');
       throw new Error(
-        `Function "${functionKey}" belongs to resolver "${owner}", but module "${moduleKey}" uses resolver "${route.resolverFunctionKey}". ` +
+        `Function "${functionKey}" belongs to resolver${owners.size > 1 ? 's' : ''} ${named}, but module "${moduleKey}" uses resolver "${route.resolverFunctionKey}". ` +
         `In Forge, each module can only invoke functions defined in its own resolver.`
       );
     }
@@ -469,9 +575,10 @@ export class ForgeSimulator {
    * invocation-context purposes (realtime scoped-publish channel keys).
    *
    * Precedence:
-   *   1. Explicit moduleKey from InvokeOptions (dev server passes this).
-   *   2. Unambiguous derivation: the function's owning resolver is routed
-   *      by exactly one module.
+   *   1. Explicit moduleKey from InvokeOptions (both bridge hosts pass the
+   *      module that owns the frame).
+   *   2. Unambiguous derivation: among the modules whose resolver function
+   *      defines the key, the one being rendered, or the only one.
    *   3. The actively rendered UI module (in-process render path).
    *
    * Returns null when no module can be determined — a scoped
@@ -481,15 +588,17 @@ export class ForgeSimulator {
   private resolveInvocationModuleKey(functionKey: string, explicitModuleKey?: string): string | null {
     if (explicitModuleKey) return explicitModuleKey;
 
-    const owner = this.resolverOwnership.get(functionKey);
-    if (owner) {
+    const active = this.ui.getActiveModule();
+    const owners = this.functionsDefining(functionKey);
+    if (owners.size > 0) {
       const modules = [...this.moduleRouting.entries()]
-        .filter(([, r]) => r.resolverFunctionKey === owner)
+        .filter(([, r]) => r.resolverFunctionKey !== undefined && owners.has(r.resolverFunctionKey))
         .map(([k]) => k);
+      if (active !== null && modules.includes(active)) return active;
       if (modules.length === 1) return modules[0];
     }
 
-    return this.ui.getActiveModule();
+    return active;
   }
 
   /**
@@ -565,6 +674,7 @@ export class ForgeSimulator {
     options?: InvokeOptions
   ): Promise<any> {
     const { moduleKey, contextOverride } = parseInvokeOptions(options);
+    payload = wireInvokePayload(functionKey, payload);
 
     // Web trigger handlers expect (request, context) — NOT the resolver
     // { payload, context } convention. Real Forge has no bridge-invoke path
@@ -587,38 +697,133 @@ export class ForgeSimulator {
     // Validate module → resolver access if module context is available
     this.validateResolverAccess(functionKey, moduleKey);
 
-    // Determine function type for timeout limits
-    const fnMeta = this.manifest?.functions.get(functionKey);
-    const fnType = fnMeta?.type || 'resolver';
+    // The module a bridge invoke comes from (named by the caller, or the one
+    // being rendered) names the resolver function whose closure answers, as
+    // the platform routes it: module → function → that function's closure.
+    const routedModule = moduleKey ?? this.ui.getActiveModule() ?? undefined;
+    const route: InvokeRoute | undefined = routedModule
+      ? {
+          moduleKey: routedModule,
+          functionKey: this.moduleRouting.get(routedModule)?.resolverFunctionKey,
+          explicit: moduleKey !== undefined,
+        }
+      : undefined;
 
-    // Invocation context for shims (realtime scoped-publish gate).
-    // Rovo actions and workflow functions are NOT frontend invocation
-    // contexts in Forge, so they don't get scoped realtime.publish().
+    // The function's kind comes from the module that binds it in the
+    // manifest (or the registry for programmatic registration). It decides
+    // the time budget and, through functionTypeHasUser, whether the function
+    // runs as the invoking user or as the app.
+    const fnMeta = this.manifest?.functions.get(functionKey);
+    const fnType: ForgeFunctionType = fnMeta?.type ?? this.functions.getType(functionKey) ?? 'resolver';
+    const runsAsUser = functionTypeHasUser(fnType);
+
+    // Invocation context for shims (realtime scoped-publish gate): only a
+    // resolver is a frontend invocation context in Forge. A bare function
+    // driven straight through sim.invoke() counts as one.
     const invocationCtx: RealtimeInvocationContext = {
-      kind: fnType === 'action' ? 'action' : fnType === 'workflow' ? 'workflow' : 'resolver',
+      kind: fnType === 'generic' ? 'resolver' : fnType,
       moduleKey: this.resolveInvocationModuleKey(functionKey, moduleKey),
     };
 
+    // A kind without a user gets Forge's documented Context, built per kind;
+    // a per-call override still applies on top (the caller asked for it).
+    const functionContext = runsAsUser
+      ? undefined
+      : { ...this.buildFunctionContext(fnType), ...(contextOverride ?? {}) };
+
+    // `req.context.moduleKey` and `getAppContext().moduleKey` describe the
+    // same invocation, so a resolved module key reaches both — as the
+    // manifest names it: a sub-module (`--view` / `--edit` / `--config`)
+    // routes under its own key, but the platform has one module there.
+    const attributedModuleKey = invocationCtx.moduleKey ?? this.currentModuleKey;
+    const reportedModuleKey = attributedModuleKey === undefined
+      ? undefined
+      : contextModuleKey(this.manifest, attributedModuleKey);
+    const resolverOverride =
+      reportedModuleKey !== undefined && contextOverride?.moduleKey === undefined
+        ? { ...(contextOverride ?? {}), moduleKey: reportedModuleKey }
+        : contextOverride;
+
+    // Calling convention, from the function-arguments reference: every
+    // function that is not a @forge/resolver definition receives two
+    // arguments, (payload, context), with context in the documented Context
+    // shape; only resolver definitions get one { payload, context } request.
+    // The manifest kind decides which, so a Rovo action, workflow rule, JQL
+    // function, custom-field value or pre-uninstall function written as the
+    // module page shows it runs here as it does on Forge.
+    const forgeConvention = fnType !== 'resolver' && fnType !== 'generic';
+    let call: () => Promise<any>;
+    if (!forgeConvention) {
+      call = () => functionContext
+        ? this.resolver.invokeWithContext(functionKey, payload, functionContext, route)
+        : this.resolver.invoke(functionKey, payload, resolverOverride, route);
+    } else {
+      const handler = this.getFunction(functionKey);
+      if (!handler) {
+        throw new Error(
+          `No function loaded for "${functionKey}" (a ${fnType} function in the manifest). Did the deploy succeed?`
+        );
+      }
+      if (functionContext) {
+        call = () => this.resolver.runWithContext(
+          functionContext as ResolverContext,
+          () => handler(payload ?? {}, functionContext),
+        );
+      } else {
+        // A user kind called with Forge's convention (a Rovo action): the
+        // invoking user is `context.principal`, and the runtime sees the
+        // same user as a resolver would.
+        const userContext = this.resolver.resolveContext(resolverOverride);
+        const forgeContext: Record<string, unknown> = { installContext: userContext.installContext };
+        if (userContext.accountId) forgeContext.principal = { accountId: userContext.accountId };
+        if (userContext.license !== undefined) forgeContext.license = userContext.license;
+        call = () => this.resolver.runWithContext(userContext, () => handler(payload ?? {}, forgeContext));
+      }
+    }
+
+    const budgetSeconds = invocationBudgetSeconds(fnType, fnMeta?.timeoutSeconds);
     const startMs = Date.now();
     this.pendingInvokeCount++;
     try {
-      const { result, console: captured } = await this.runInInvocationContext(invocationCtx, () =>
-        withCapture(() =>
-          this.resolver.invoke(functionKey, payload, contextOverride)
-        )
+      const { result, console: captured } = await this.runInInvocationContext(
+        invocationCtx,
+        {
+          invocationId: `sim-invocation-${randomUUID()}`,
+          functionKey,
+          moduleKey: reportedModuleKey ?? invocationCtx.moduleKey,
+          moduleType: fnType,
+          startMs,
+          timeoutMs: budgetSeconds * 1000,
+          // User kinds leave `context` unset: the resolver computes the
+          // merged context (including the per-call override) and exposes it
+          // via getActiveContext(). User-less kinds record theirs here, which
+          // is what the runtime view reads (no accountId, so no aaid).
+          ...(functionContext ? { context: functionContext } : {}),
+        },
+        () => withCapture(call)
       );
       this.consoleLogs.push(...captured);
       for (const line of captured) {
         this.log(`console.${line.level}`, line.message);
       }
-      this.checkInvocationTime(functionKey, startMs, fnType, fnMeta?.timeoutSeconds);
+      this.checkInvocationTime(functionKey, startMs, fnType, budgetSeconds);
       this.log('invoke', `Resolver "${functionKey}" returned`, result);
       return result;
     } catch (err) {
       if ((err as any).capturedConsole) {
         this.consoleLogs.push(...(err as any).capturedConsole);
       }
-      this.checkInvocationTime(functionKey, startMs, fnType, fnMeta?.timeoutSeconds);
+      this.checkInvocationTime(functionKey, startMs, fnType, budgetSeconds);
+      if ((err as { name?: string })?.name === 'NEEDS_AUTHENTICATION_ERR') {
+        // withProvider().requestCredentials() rejected, as it does on Forge,
+        // where the platform catches this and replaces the app with a
+        // consent button. The sim has no consent UI: say what to do instead.
+        const serviceKey = (err as { serviceKey?: string }).serviceKey ?? 'the provider';
+        this.log('warn',
+          `Resolver "${functionKey}" requested credentials for "${serviceKey}". On Forge the user would ` +
+          `see a consent button; here, authorize the provider out of band (forge-sim auth --provider ` +
+          `${serviceKey}, the Tools UI Providers tab, or sim.externalAuth.setToken() in a test) and invoke again.`);
+      }
       this.log('error', `Resolver "${functionKey}" failed: ${err}`);
       throw err;
     } finally {
@@ -724,13 +929,33 @@ export class ForgeSimulator {
    *
    * The handler runs inside a 'consumer' invocation context — like real
    * Forge, queue consumers are async (non-frontend) invocations, so scoped
-   * realtime.publish() is unavailable there (use publishGlobal()).
+   * realtime.publish() is unavailable there (use publishGlobal()). The
+   * `context` the queue delivers is the sim's consumer Context
+   * (buildFunctionContext): the app's identity, never the pusher's user.
    */
-  registerConsumer(queueKey: string, handler: (event: any, context: any) => Promise<any>): void {
+  registerConsumer(
+    queueKey: string,
+    handler: (event: any, context: any) => Promise<any>,
+    registration: ConsumerRegistration = {},
+  ): void {
+    const budgetSeconds = invocationBudgetSeconds('consumer', registration.timeoutSeconds);
     this.queue.registerConsumer(queueKey, (event: any, context: any) =>
-      this.runInInvocationContext({ kind: 'consumer', moduleKey: null }, () =>
-        handler(event, context)
-      )
+      this.runInInvocationContext(
+        { kind: 'consumer', moduleKey: registration.moduleKey ?? null },
+        {
+          invocationId: `sim-invocation-${randomUUID()}`,
+          functionKey: registration.functionKey ?? null,
+          // getAppContext().moduleKey is the consumer module's key, as on
+          // Forge; a bare queue registration has only the queue to name.
+          moduleKey: registration.moduleKey ?? queueKey,
+          moduleType: 'consumer',
+          startMs: Date.now(),
+          timeoutMs: budgetSeconds * 1000,
+          context,
+        },
+        () => handler(event, context)
+      ),
+      { timeoutSeconds: budgetSeconds },
     );
   }
 
@@ -754,28 +979,38 @@ export class ForgeSimulator {
    */
   getDefaultContext(): ResolverContext {
     const account = this.productApi.connectedAccount;
+    const cloudId = account?.cloudId ?? 'sim-cloud-001';
     return {
       accountId: account?.accountId ?? 'sim-user-001',
-      cloudId: account?.cloudId ?? 'sim-cloud-001',
+      cloudId,
       siteUrl: account ? `https://${account.site}` : 'https://sim-site.atlassian.net',
       moduleKey: 'sim-module',
-      installContext: account
-        ? `ari:cloud:jira::site/${account.cloudId}`
-        : 'ari:cloud:jira::site/sim-site',
+      // One site id per installation: the install ARI names the same cloudId
+      // the context reports.
+      installContext: `ari:cloud:jira::site/${cloudId}`,
     };
   }
 
   /**
-   * Build a Forge context for trigger/consumer invocation. Layers any
-   * explicit overrides on top of the simulator's default context and the
-   * resolver's context overrides.
+   * The `context` argument for a function kind that runs without a user:
+   * Forge's documented Context
+   * (https://developer.atlassian.com/platform/forge/function-reference/arguments/),
+   * which is `installContext` plus the optional `license`, and never a
+   * `principal`, `accountId` or `cloudId`. Who a function runs as is decided
+   * by its kind (function-registry.ts), so the sticky resolver context and
+   * the last render's user do not reach here; only the installation-level
+   * fields of `setContext()` (`installContext`, `license`) do.
    */
-  private buildContext(overrides?: Record<string, unknown>): Record<string, unknown> {
-    return {
-      ...this.getDefaultContext(),
-      ...this.resolver.getContextOverrides(),
-      ...overrides,
+  buildFunctionContext(kind: ForgeFunctionType): Record<string, unknown> {
+    if (functionTypeHasUser(kind)) {
+      throw new Error(`buildFunctionContext: "${kind}" functions run as a user; their context comes from the resolver.`);
+    }
+    const sticky = this.resolver.getContextOverrides();
+    const context: Record<string, unknown> = {
+      installContext: sticky.installContext ?? this.getDefaultContext().installContext,
     };
+    if (sticky.license !== undefined) context.license = sticky.license;
+    return context;
   }
 
   /**
@@ -784,6 +1019,12 @@ export class ForgeSimulator {
    * Per Forge docs, trigger handlers receive TWO arguments: (event, context)
    * - event: event-specific payload ({ issue: {...} }, { sprint: {...} }, etc.)
    * - context: standard context object
+   *
+   * The payload names its event as `eventType`, as every product event and
+   * custom app event does on Forge, unless `data` supplies one. The two life
+   * cycle events (`avi:forge:installed:app`, `avi:forge:upgraded:app`) have
+   * no such field, so they get none:
+   * https://developer.atlassian.com/platform/forge/events-reference/life-cycle/
    *
    * Overload behavior:
    * - known documented trigger names get strong payload typing
@@ -805,8 +1046,8 @@ export class ForgeSimulator {
       return [];
     }
 
-    const context = this.buildContext();
-    const event = { event: eventName, ...data };
+    const context = this.buildFunctionContext('trigger');
+    const event = triggerEventPayload(eventName, data);
 
     // Eval-10 F10: real custom app-event deliveries carry per-subscriber
     // `context` (cloudId + the RECEIVING trigger's moduleKey + userAccess)
@@ -830,7 +1071,7 @@ export class ForgeSimulator {
         ? {
             ...event,
             context: data.context ?? {
-              cloudId: (context as any).cloudId,
+              cloudId: this.getDefaultContext().cloudId,
               moduleKey: trigger.key,
               userAccess: { enabled: false },
             },
@@ -842,6 +1083,15 @@ export class ForgeSimulator {
       try {
         const { result, console: captured } = await this.runInInvocationContext(
           { kind: 'trigger', moduleKey: null },
+          {
+            invocationId: `sim-invocation-${randomUUID()}`,
+            functionKey: trigger.functionKey,
+            moduleKey: trigger.key,
+            moduleType: 'trigger',
+            startMs: triggerStartMs,
+            timeoutMs: INVOCATION_LIMITS.trigger * 1000,
+            context,
+          },
           () => withCapture(() => handler(deliveredEvent, context))
         );
         this.consoleLogs.push(...captured);
@@ -868,12 +1118,18 @@ export class ForgeSimulator {
    * Per Forge docs, scheduled trigger handlers receive a SINGLE argument:
    *   { context: { cloudId, moduleKey }, contextToken }
    *
-   * They MUST return: { statusCode: number, body?: string, headers?: object, statusText?: string }
-   * - statusCode 204 = success
-   * - statusCode 5xx = error
-   * - Missing/wrong format = 424 Failed Dependency (platform error)
+   * The handler's RETURN VALUE IS IGNORED — Atlassian's scheduled-trigger
+   * doc: "If a function invoked from a scheduled trigger returns a value,
+   * it is ignored." (An earlier version demanded the web-trigger
+   * { statusCode } shape and reported 424 otherwise, which failed deploys
+   * for handlers Atlassian's own example uses — adversarial 1019 F4.)
+   *
+   * The sim's result shape is its own report, not a platform response:
+   * - handler completed → { statusCode: 204 }
+   * - handler threw     → { statusCode: 500, error } (Forge logs the error
+   *   and does not retry; here the error is surfaced to the caller)
    */
-  async fireScheduledTrigger(triggerKey: string): Promise<{ statusCode: number; body?: string; error?: string }> {
+  async fireScheduledTrigger(triggerKey: string): Promise<{ statusCode: number; error?: string }> {
     if (!this.manifest) {
       throw new Error('No manifest loaded. Call loadManifest() first.');
     }
@@ -892,24 +1148,33 @@ export class ForgeSimulator {
 
     // Scheduled triggers can have custom timeoutSeconds (up to 900s)
     const fnMeta = this.manifest.functions.get(st.functionKey);
-    const customTimeout = fnMeta?.timeoutSeconds;
+    const customTimeout = invocationBudgetSeconds('scheduledTrigger', fnMeta?.timeoutSeconds);
 
     // Build the request object per Forge docs
     const request = {
       context: {
-        cloudId: 'sim-cloud-001',
+        cloudId: this.getDefaultContext().cloudId,
         moduleKey: triggerKey,
       },
       contextToken: 'sim-context-token',
     };
 
-    // Build context (principal is undefined for scheduled triggers — no user involved)
-    const context = this.buildContext({ principal: undefined });
+    // Scheduled triggers run without a user context.
+    const context = this.buildFunctionContext('scheduledTrigger');
 
     const schedStartMs = Date.now();
     try {
       const { result, console: captured } = await this.runInInvocationContext(
         { kind: 'scheduledTrigger', moduleKey: null },
+        {
+          invocationId: `sim-invocation-${randomUUID()}`,
+          functionKey: st.functionKey,
+          moduleKey: triggerKey,
+          moduleType: 'scheduledTrigger',
+          startMs: schedStartMs,
+          timeoutMs: (customTimeout ?? INVOCATION_LIMITS.scheduledTrigger) * 1000,
+          context,
+        },
         () => withCapture(() => handler(request, context))
       );
       this.consoleLogs.push(...captured);
@@ -918,27 +1183,17 @@ export class ForgeSimulator {
       }
       this.checkInvocationTime(`scheduledTrigger:${triggerKey}`, schedStartMs, 'scheduledTrigger', customTimeout);
 
-      // Validate response format per Forge docs
-      if (result === undefined || result === null || typeof result !== 'object' || !('statusCode' in result)) {
-        this.log('warn',
-          `Scheduled trigger "${triggerKey}" returned invalid response (missing statusCode). ` +
-          `Forge would record a 424 Failed Dependency. Got: ${JSON.stringify(result)}`
+      // Per Forge docs the return value is ignored — any completion is a
+      // success. Mention non-undefined returns so apps written against the
+      // old (wrong) { statusCode } contract learn the value does nothing.
+      if (result !== undefined && result !== null) {
+        this.log('scheduledTrigger',
+          `Scheduled trigger "${triggerKey}" returned a value — ignored ` +
+          `(per Forge: scheduled trigger return values are ignored)`
         );
-        return {
-          statusCode: 424,
-          error: `Invalid response from scheduled trigger "${triggerKey}": must return { statusCode, body?, headers?, statusText? }`,
-        };
       }
-
-      const typedResult = result as { statusCode: number; body?: string; headers?: Record<string, string[]>; statusText?: string };
-
-      if (typedResult.statusCode >= 500) {
-        this.log('error', `Scheduled trigger "${triggerKey}" returned error status: ${typedResult.statusCode}`);
-      } else if (typedResult.statusCode === 204) {
-        this.log('scheduledTrigger', `Scheduled trigger "${triggerKey}" completed successfully (204)`);
-      }
-
-      return typedResult;
+      this.log('scheduledTrigger', `Scheduled trigger "${triggerKey}" completed successfully`);
+      return { statusCode: 204 };
     } catch (err) {
       if ((err as any).capturedConsole) {
         this.consoleLogs.push(...(err as any).capturedConsole);
@@ -989,18 +1244,30 @@ export class ForgeSimulator {
     this.log('webTrigger', `Firing web trigger: ${triggerKey} (${trigger.functionKey}) ${forgeRequest.method} ${forgeRequest.path}`);
 
     const fnMeta = this.manifest.functions.get(trigger.functionKey);
+    // Web triggers run without a user context.
+    const context = this.buildFunctionContext('webTrigger');
     const startMs = Date.now();
     this.pendingInvokeCount++;
     try {
       const { result, console: captured } = await this.runInInvocationContext(
         { kind: 'webTrigger', moduleKey: null },
-        () => withCapture(() => executeWebTrigger(this, trigger, forgeRequest))
+        {
+          invocationId: `sim-invocation-${randomUUID()}`,
+          functionKey: trigger.functionKey,
+          moduleKey: triggerKey,
+          moduleType: 'webTrigger',
+          startMs,
+          // timeoutSeconds does not apply to web triggers (function module reference).
+          timeoutMs: INVOCATION_LIMITS.webTrigger * 1000,
+          context,
+        },
+        () => withCapture(() => executeWebTrigger(this, trigger, forgeRequest, context))
       );
       this.consoleLogs.push(...captured);
       for (const line of captured) {
         this.log(`console.${line.level}`, line.message);
       }
-      this.checkInvocationTime(`webTrigger:${triggerKey}`, startMs, 'webTrigger', fnMeta?.timeoutSeconds);
+      this.checkInvocationTime(`webTrigger:${triggerKey}`, startMs, 'webTrigger');
       this.log('webTrigger', `Web trigger "${triggerKey}" → ${result.statusCode}`);
       return result;
     } catch (err) {
@@ -1181,6 +1448,12 @@ export class ForgeSimulator {
    * Load auth credentials from environment variables and/or .forge-sim config files.
    * **Must be called after deploy()** — uses the deployed app directory for .forge-sim lookups.
    *
+   * This is the ONLY way the in-process library connects: `createSimulator()`
+   * and `deploy()` never load credentials on their own. The channels decide
+   * when to call it (src/auth/connect-policy.ts): `forge-sim dev` by default
+   * (`--offline` to skip), the MCP server and the CLI daemon only when asked
+   * (`--connect` / FORGE_SIM_CONNECT=1). Mocks win over whatever it connects.
+   *
    * ENV vars take priority over .forge-sim files.
    *
    * **Atlassian credentials (ENV):**
@@ -1205,6 +1478,15 @@ export class ForgeSimulator {
     }
     const appDir = this.appDir;
     const result: LoadAuthResult = { atlassian: { connected: false }, providers: [] };
+    // Record what this call loads, so unloadAuth() can take back exactly
+    // that (and nothing set some other way). Cumulative across calls.
+    const loaded = (this.loadedAuth ??= {
+      account: null, tokens: new Map(), secrets: new Map(), llmKey: null,
+    });
+    const setToken = (providerKey: string, token: import('./auth/credentials.js').ThirdPartyToken) => {
+      this.externalAuth.setToken(providerKey, token);
+      loaded.tokens.set(providerKey, token);
+    };
 
     // Track which provider keys got tokens from env vars (so we skip them in fallback)
     const envProviderKeys = new Set<string>();
@@ -1233,6 +1515,7 @@ export class ForgeSimulator {
       };
 
       this.productApi.connectRealApis(account);
+      loaded.account = account;
       result.atlassian = { connected: true, site: envSite, authType: 'pat' };
       this.log('info', `Connected to Atlassian via PAT (env): ${envSite}`);
     } else {
@@ -1244,6 +1527,7 @@ export class ForgeSimulator {
 
         if (account) {
           this.productApi.connectRealApis(account);
+          loaded.account = account;
 
           result.atlassian = { connected: true, site: account.site, authType: account.authType };
           this.log('info', `Connected to Atlassian via PAT (.forge-sim): ${account.site}`);
@@ -1254,7 +1538,7 @@ export class ForgeSimulator {
             for (const [providerKey, token] of Object.entries(thirdPartyTokens)) {
               // Only set if not already set by env var
               if (!envProviderKeys.has(providerKey)) {
-                this.externalAuth.setToken(providerKey, token);
+                setToken(providerKey, token);
                 result.providers.push(providerKey);
                 this.log('info', `Loaded 3p token (.forge-sim): ${providerKey}`);
               }
@@ -1273,7 +1557,7 @@ export class ForgeSimulator {
         // Extract provider key: FORGE_SIM_PROVIDER_GOOGLE_APIS_TOKEN → GOOGLE_APIS → google-apis
         const rawKey = envKey.slice(providerEnvPrefix.length, -providerEnvSuffix.length);
         const providerKey = rawKey.toLowerCase().replace(/_/g, '-');
-        this.externalAuth.setToken(providerKey, { provider: providerKey, accessToken: envValue });
+        setToken(providerKey, { provider: providerKey, accessToken: envValue });
         envProviderKeys.add(providerKey);
         if (!result.providers.includes(providerKey)) {
           result.providers.push(providerKey);
@@ -1295,7 +1579,7 @@ export class ForgeSimulator {
           if (thirdPartyTokens) {
             for (const [providerKey, token] of Object.entries(thirdPartyTokens)) {
               if (!envProviderKeys.has(providerKey)) {
-                this.externalAuth.setToken(providerKey, token);
+                setToken(providerKey, token);
                 if (!result.providers.includes(providerKey)) {
                   result.providers.push(providerKey);
                 }
@@ -1313,8 +1597,12 @@ export class ForgeSimulator {
       const { loadProviderSecrets } = await import('./external-auth-store.js');
       const secrets = await loadProviderSecrets(appDir);
       this.externalAuth.loadSecrets(secrets);
+      for (const [key, val] of Object.entries(secrets)) {
+        if (val.clientSecret) loaded.secrets.set(key, val.clientSecret);
+      }
       const secretCount = Object.keys(secrets).length;
       if (secretCount > 0) {
+        result.providerSecrets = secretCount;
         this.log('info', `Loaded ${secretCount} provider secret${secretCount > 1 ? 's' : ''}`);
       }
     } catch {}
@@ -1325,14 +1613,85 @@ export class ForgeSimulator {
       const { getAnthropicApiKey } = await import('./auth/config.js');
       const llmKey = await getAnthropicApiKey();
       if (llmKey) {
-        this.llm.setApiKey(llmKey);
         const source = process.env.ANTHROPIC_API_KEY?.trim() ? 'env' : 'config';
+        // An env key is read at call time (SimulatedLLM.getApiKey) whether
+        // or not this runs, so only the `auth --llm` config key is loaded
+        // here — and only it is recorded, so unloadAuth() never reports
+        // taking back a key that keeps working.
+        if (source === 'config') {
+          this.llm.setApiKey(llmKey);
+          loaded.llmKey = llmKey;
+        }
         result.llm = { configured: true, source };
         this.log('info', `Loaded Anthropic API key (${source})`);
       }
     } catch {}
 
     return result;
+  }
+
+  /** What loadAuthFromEnv() loaded, for unloadAuth(). Null when nothing was. */
+  private loadedAuth: {
+    account: import('./auth/credentials.js').AtlassianAccount | null;
+    tokens: Map<string, import('./auth/credentials.js').ThirdPartyToken>;
+    secrets: Map<string, string>;
+    llmKey: string | null;
+  } | null = null;
+
+  /**
+   * Take back what `loadAuthFromEnv()` loaded: disconnect the Atlassian
+   * account and drop the provider tokens, provider client secrets and
+   * Anthropic config key it set — including a provider token DERIVED from
+   * one of them: a loaded token that was refreshed since, or a token an
+   * OAuth flow exchanged with a loaded client secret. Anything else is left
+   * alone: a value set some other way (a test's own `externalAuth.setToken()`
+   * after the load), and an `ANTHROPIC_API_KEY` in the process env, which
+   * applies at call time and is not forge-sim's to unload. A value the load
+   * overwrote is removed, not restored. Returns what was dropped.
+   *
+   * Recording is cumulative across `loadAuthFromEnv()` calls and cleared
+   * here. `reset()` does not do this (it keeps provider tokens and the LLM
+   * key); the daemon and dev Tools API call it on every `/api/reset` and
+   * before every `/api/deploy` (a connecting one reloads after deploying),
+   * and MCP `forge_deploy` before deploying, so nothing an earlier connect
+   * loaded outlives a deploy or reset that did not ask for it.
+   */
+  unloadAuth(): UnloadAuthResult {
+    const dropped: UnloadAuthResult = { providers: [], providerSecrets: 0, llm: false };
+    const loaded = this.loadedAuth;
+    this.loadedAuth = null;
+    if (!loaded) return dropped;
+
+    if (loaded.account && this.productApi.connectedAccount === loaded.account) {
+      this.productApi.disconnectRealApis();
+      dropped.atlassian = loaded.account.site;
+    }
+    for (const key of new Set([...loaded.tokens.keys(), ...loaded.secrets.keys()])) {
+      const current = this.externalAuth.getToken(key);
+      if (!current) continue;
+      const origin = this.externalAuth.tokenOrigin(current);
+      const fromLoad = 'exchangedWith' in origin
+        ? origin.exchangedWith === loaded.secrets.get(key)
+        : origin === loaded.tokens.get(key);
+      if (fromLoad) {
+        this.externalAuth.revokeToken(key);
+        dropped.providers.push(key);
+      }
+    }
+    for (const [key, secret] of loaded.secrets) {
+      if (this.externalAuth.getSecret(key) === secret) {
+        this.externalAuth.removeSecret(key);
+        dropped.providerSecrets++;
+      }
+    }
+    if (loaded.llmKey !== null && this.llm.getConfigApiKey() === loaded.llmKey) {
+      this.llm.clearApiKey();
+      dropped.llm = true;
+    }
+    if (dropped.atlassian || dropped.providers.length > 0 || dropped.providerSecrets > 0 || dropped.llm) {
+      this.log('info', 'Unloaded stored credentials', dropped);
+    }
+    return dropped;
   }
 
   // ── Full Reset ──────────────────────────────────────────────────────────
@@ -1378,7 +1737,7 @@ export class ForgeSimulator {
     this.manifest = null;
     this.logs.length = 0;
     this.consoleLogs.length = 0;
-    // SQL: drop all tables but keep the server running.
+    // SQL: drop every view, table and routine but keep the server running.
     await this.sql.reset();
   }
 
@@ -1392,6 +1751,14 @@ export class ForgeSimulator {
    * unhandled ForgeSQLError ("connection is in closed state") that the test
    * runner can't attribute to anything. If invocations are still stuck
    * after the drain window, stop() warns and proceeds.
+   *
+   * Then releases what this simulator put in the process: the environment
+   * variables a deploy injected into process.env go back to their prior
+   * values, and if this is the bound simulator the seams are detached, so
+   * a late call from its app code fails naming the stop, the bridge call
+   * log is cleared, and getSimulator() throws until the next simulator is
+   * constructed. A simulator another one has superseded releases only its
+   * own variables.
    */
   async stop(): Promise<void> {
     try {
@@ -1404,6 +1771,9 @@ export class ForgeSimulator {
     }
     this.objectStore.stop();
     await this.sql.stop();
+    this.variables.reset();
+    this.i18n.dispose();
+    unbindSimulator(this);
   }
 }
 
@@ -1414,6 +1784,18 @@ export interface LogEntry {
   data?: any;
 }
 
+/** What `sim.unloadAuth()` dropped. */
+export interface UnloadAuthResult {
+  /** Site of the Atlassian account it disconnected, if one was connected. */
+  atlassian?: string;
+  /** Provider keys whose loaded token it removed (or a token refreshed from it, or exchanged with a loaded client secret). */
+  providers: string[];
+  /** Number of provider client secrets it removed. */
+  providerSecrets: number;
+  /** Whether it cleared the `forge-sim auth --llm` config key. */
+  llm: boolean;
+}
+
 export interface LoadAuthResult {
   atlassian: {
     connected: boolean;
@@ -1422,6 +1804,11 @@ export interface LoadAuthResult {
   };
   /** Provider keys that had tokens loaded (from env or .forge-sim). */
   providers: string[];
+  /**
+   * Number of provider client secrets loaded from
+   * `<app>/.forge-sim/providers.json`. Present only when at least one was.
+   */
+  providerSecrets?: number;
   /** LLM (Anthropic) API key status. */
   llm?: {
     configured: boolean;
@@ -1534,14 +1921,14 @@ export { UnifiedKVS, WhereConditions, KVSQueryBuilder } from './kvs.js';
 export { UnifiedKVS as SimulatedKVS } from './kvs.js';
 export { SimulatedQueue } from './queue.js';
 export { SimulatedResolver } from './resolver.js';
-export { SimulatedProductApi, route } from './product-api.js';
+export { SimulatedProductApi } from './product-api.js';
 export { parseManifest, parseManifestContent } from './manifest.js';
 export { setSimulator };
 export { getSimulator } from './shims/globals.js';
 export type { ParsedManifest } from './manifest.js';
 export type { ConsoleLine } from './console-capture.js';
-export { SimulatedForgeSQL } from './forge-sql.js';
-export type { ForgeSQLOptions } from './forge-sql.js';
+export { SimulatedForgeSQL, SqlRestoreError } from './forge-sql.js';
+export type { ForgeSQLOptions, SqlRestoreSummary } from './forge-sql.js';
 /** @deprecated Use UnifiedKVS instead */
 export { UnifiedKVS as SimulatedEntityStore } from './kvs.js';
 export type { EntitySchema, IndexDefinition, StoredEntry } from './kvs.js';

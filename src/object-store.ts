@@ -131,6 +131,12 @@ interface PresignedToken {
 /** Serializable dump for persistence. Buffers are base64-encoded. */
 export interface ObjectStoreDump {
   objects: Array<Omit<StoredObject, 'buffer'> & { data: string }>;
+  /**
+   * Unexpired pre-signed URL tokens. A URL is valid for its TTL ("The
+   * created URL will expire after 1 hour", object-store-api reference),
+   * not for the life of the process that minted it.
+   */
+  tokens?: Array<PresignedToken & { id: string }>;
 }
 
 /** Error with a stable `code` for programmatic assertions. */
@@ -764,25 +770,36 @@ export class SimulatedObjectStore {
 
   // ── Persistence ────────────────────────────────────────────────────
 
-  /** Dump full state for persistence. Tokens are ephemeral and excluded. */
+  /** Dump full state for persistence: live objects and unexpired tokens. */
   dumpAll(): ObjectStoreDump {
+    const now = this.now();
     return {
-      objects: [...this.objects.values()].map(({ buffer, ...meta }) => ({
-        ...meta,
-        data: buffer.toString('base64'),
-      })),
+      objects: [...this.objects.values()]
+        .filter((obj) => obj.expiresAt > now)
+        .map(({ buffer, ...meta }) => ({
+          ...meta,
+          data: buffer.toString('base64'),
+        })),
+      tokens: [...this.tokens.entries()]
+        .filter(([, t]) => t.urlExpiresAt > now)
+        .map(([id, t]) => ({ id, ...t })),
     };
   }
 
-  /** Restore full state from a persistence dump. */
+  /** Restore full state from a persistence dump (expired entries are skipped). */
   restoreAll(dump: ObjectStoreDump): void {
     if (!dump?.objects) return;
+    const now = this.now();
     for (const entry of dump.objects) {
+      if (entry.expiresAt <= now) continue;
       const { data, ...meta } = entry;
       this.objects.set(this.objKey(entry.bucket, entry.key), {
         ...meta,
         buffer: Buffer.from(data, 'base64'),
       });
+    }
+    for (const { id, ...token } of dump.tokens ?? []) {
+      if (token.urlExpiresAt > now) this.tokens.set(id, token);
     }
   }
 

@@ -18,6 +18,8 @@ import ForgeReconciler, {
   DynamicTable,
   InlineEdit,
   ChromelessEditor,
+  Popup,
+  Comment,
   useForm,
   ErrorMessage,
 } from '@forge/react';
@@ -209,6 +211,27 @@ const TableButtonTest = () => {
   );
 };
 
+// ── Section 7b: DynamicTable edge states (empty rows, isLoading) ────────
+// Ported from the retired renderer/e2e harness so these states are covered
+// through the real @forge/react → bridge → renderer pipeline.
+
+const TableStatesTest = () => {
+  const head = {
+    cells: [
+      { key: 'name', content: 'Name' },
+      { key: 'value', content: 'Value' },
+    ],
+  };
+  return (
+    <Stack>
+      <Heading as="h3">table-empty-test</Heading>
+      <DynamicTable testId="table-empty" head={head} rows={[]} />
+      <Heading as="h3">table-loading-test</Heading>
+      <DynamicTable testId="table-loading" head={head} rows={[]} isLoading />
+    </Stack>
+  );
+};
+
 // ── Section 8: RadioGroup onChange ──────────────────────────────────────
 
 const radioOptions = [
@@ -295,6 +318,47 @@ const ChromelessEditorTest = () => {
   );
 };
 
+// ── Section 11: Popup, with the open state in the app ───────────────────
+
+const PopupTest = () => {
+  const [open, setOpen] = useState(false);
+  const [closes, setCloses] = useState(0);
+  return (
+    <Stack>
+      <Heading as="h3">popup-test</Heading>
+      <Popup
+        isOpen={open}
+        onClose={() => {
+          setOpen(false);
+          setCloses((n) => n + 1);
+        }}
+        placement="bottom-start"
+        content={() => (
+          <Box padding="space.200">
+            <Text>popup-content</Text>
+          </Box>
+        )}
+        trigger={() => <Button onClick={() => setOpen(!open)}>Toggle popup</Button>}
+      />
+      <Text testId="popup-result">popup-open:{String(open)} popup-closes:{closes}</Text>
+    </Stack>
+  );
+};
+
+// ── Section 12: Comment, with an avatar and a body ──────────────────────
+
+const CommentTest = () => (
+  <Stack>
+    <Heading as="h3">comment-test</Heading>
+    <Comment
+      author={{ text: 'Alice Chen' }}
+      time={{ text: 'Jun 30, 2026' }}
+      avatar={<Text>comment-avatar</Text>}
+      content={<Text>comment-body</Text>}
+    />
+  </Stack>
+);
+
 // ── Main App ───────────────────────────────────────────────────────────
 
 const App = () => {
@@ -308,9 +372,12 @@ const App = () => {
       <SelectTest />
       <ToggleTest />
       <TableButtonTest />
+      <TableStatesTest />
       <RadioTest />
       <InlineEditTest />
       <ChromelessEditorTest />
+      <PopupTest />
+      <CommentTest />
     </Stack>
   );
 };

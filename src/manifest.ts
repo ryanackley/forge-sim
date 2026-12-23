@@ -3,27 +3,49 @@
  *
  * Reads manifest.yml and extracts module definitions, function mappings,
  * consumer/queue relationships, and scheduled triggers.
+ *
+ * A module type with a main resource or nested entry points (custom fields,
+ * macros, workflow rules) is split into frames by the module-type registry
+ * (src/module-types/, docs/reference/module-types.md); this file registers
+ * the functions such a module names and parses everything else.
  */
 
 import { parse as parseYaml } from 'yaml';
 import { readFile } from 'fs/promises';
+import './runtime/node-fetch-dispatcher.js';
+import { getHandlersDirectory } from '@forge/manifest';
+import type { External, Resources } from '@forge/manifest';
 import type {
   ForgeManifest,
-  ManifestModule,
   ManifestRemote,
   ManifestEndpoint,
   ManifestAuthProvider,
   ManifestEntityDef,
   ManifestEntityIndex,
 } from './types.js';
+import { moduleTypeDescriptor, splitsFrames, splitModule, type EntryPointName } from './module-types/index.js';
 
 export interface ManifestWarning {
   level: 'error' | 'warning' | 'info';
   message: string;
 }
 
+/**
+ * The manifest's `translations:` section as written: the locale files the
+ * app ships and the fallback rules. `forge deploy` builds the `__LOCALES__`
+ * bundle from it, and so does the sim (src/i18n-bundle.ts).
+ * https://developer.atlassian.com/platform/forge/manifest-reference/translations/
+ */
+export interface ManifestTranslations {
+  /** Locale code → path of its JSON file, relative to the app root. */
+  resources: Array<{ key: string; path: string }>;
+  fallback: { [locale: string]: string[] | string } & { default: string };
+}
+
 export interface ParsedManifest {
   raw: ForgeManifest;
+  /** `translations:` as written, or null when the app ships no locales. */
+  translations: ManifestTranslations | null;
   functions: Map<string, ManifestFunction>;
   resources: Map<string, ManifestResource>;
   consumers: ManifestConsumer[];
@@ -31,7 +53,24 @@ export interface ParsedManifest {
   scheduledTriggers: ManifestScheduledTrigger[];
   uiModules: ManifestUIModule[];
   webTriggers: ManifestWebTrigger[];
+  preUninstalls: ManifestPreUninstall[];
   permissions: string[];
+  /**
+   * Scope names declared with `allowImpersonation: true` (the map form of
+   * `permissions.scopes`). Non-empty means `asUser(accountId)` offline
+   * impersonation is declared, which is what lets a function without a user
+   * context act as one:
+   * https://developer.atlassian.com/platform/forge/manifest-reference/permissions/
+   */
+  impersonationScopes: string[];
+  /**
+   * `permissions.external` as written (egress allow-lists for fetch, and
+   * the resource types a frontend may load), or `{}` when absent. Both real
+   * packages hand it to apps unchanged: `@forge/api` as
+   * `getAppContext().permissions.external`, `@forge/bridge` as
+   * `view.getContext().permissions.external` — see runtimePermissions().
+   */
+  externalPermissions: External;
   remotes: Map<string, ManifestRemote>;
   endpoints: Map<string, ManifestEndpoint>;
   authProviders: Map<string, ManifestAuthProvider>;
@@ -47,7 +86,43 @@ export interface ParsedManifest {
    * validation and indexed queries match real Forge behavior.
    */
   entities: Map<string, ManifestEntityDef>;
+  /**
+   * Directory function handlers resolve from, relative to the app root:
+   * app.package.path under manual packaging (bundler: manual@2026), else
+   * 'src'. Computed with upstream @forge/manifest's getHandlersDirectory so
+   * the rule can't drift from what `forge lint`/`forge deploy` use.
+   */
+  handlersDirectory: string;
 }
+
+/**
+ * The app's granted permissions as the two real packages report them at
+ * runtime: `RuntimePermissions` in `node_modules/@forge/bridge/out/types.d.ts`
+ * ("the scopes and external permissions that the app has been granted, as
+ * configured in the manifest.yml file"), and the `permissions` field of the
+ * `appContext` the backend runtime global carries for `@forge/api`'s
+ * `getAppContext()` / `permissions.hasScope()`. The sim has no installation
+ * record separate from the manifest, so a deploy grants exactly what the
+ * manifest declares; a render or invoke `context` override models an
+ * installation that lags it.
+ */
+export interface RuntimePermissions {
+  scopes: string[];
+  external: External;
+}
+
+export function runtimePermissions(manifest: ParsedManifest | null | undefined): RuntimePermissions {
+  return {
+    scopes: [...(manifest?.permissions ?? [])],
+    external: { ...(manifest?.externalPermissions ?? {}) },
+  };
+}
+
+/** The module types whose `view` / `edit` entry points become `--view` / `--edit` sub-modules. */
+export const CUSTOM_FIELD_MODULE_TYPES: ReadonlySet<string> = new Set(['jira:customField', 'jira:customFieldType']);
+
+// The key a frame reports and the app's uuid: src/module-types/keys.ts.
+export { contextModuleKey, appUuid } from './module-types/keys.js';
 
 export interface ManifestAction {
   key: string;
@@ -60,17 +135,33 @@ export interface ManifestAction {
   configResourceKey?: string;
 }
 
-export interface ManifestResource {
-  key: string;
-  path: string; // e.g. "src/frontend/index.tsx"
-}
+/**
+ * A top-level manifest resource — exactly upstream's shape. `path` is a source
+ * file or directory (e.g. "src/frontend/index.tsx"); under manual packaging
+ * (`bundler: manual@2026`) it's a prebuilt output directory, with `entry`
+ * optionally naming multiple entry points (referenced by modules as
+ * `resource: <key>/<entryKey>`).
+ */
+export type ManifestResource = Resources[number];
+
+import type { ForgeFunctionType } from './function-registry.js';
 
 export interface ManifestFunction {
   key: string;
   handler: string; // e.g. "index.handler" or "resolvers.handler"
   timeoutSeconds?: number;
-  /** Function type: 'workflow' for post-functions/validators, 'resolver' for resolvers, etc. */
-  type?: string;
+  /**
+   * The kind of the module that binds this function (first binding wins).
+   * Decides the calling convention at deploy and who the function runs as
+   * (`functionTypeHasUser` in function-registry.ts). Unset when no known
+   * module references the function.
+   */
+  type?: ForgeFunctionType;
+}
+
+export interface ManifestPreUninstall {
+  key: string;
+  functionKey: string;
 }
 
 export interface ManifestConsumer {
@@ -120,19 +211,55 @@ export interface ManifestWebTrigger {
 export interface ManifestUIModule {
   type: string; // e.g. "jira:issuePanel", "jira:globalPage"
   key: string;
+  /**
+   * The title as the product shows it. For `title: { i18n: <key> }` this is
+   * the key until a deploy resolves it through the i18n bundle's default
+   * locale (src/deployer.ts), the value Forge displays.
+   */
   title?: string;
+  /** The `i18n:` key behind `title`, when the manifest wrote one. */
+  titleI18nKey?: string;
   resolverFunctionKey?: string;
   endpointKey?: string;
   resourceKey?: string;
+  /**
+   * Entry key within a multi-entry resource, when the module references one
+   * with the slash syntax (`resource: <resource-key>/<entry-key>`). The file
+   * is `resources.get(resourceKey).entry[entryKey]` inside the resource path.
+   */
+  entryKey?: string;
+  /**
+   * The module's `render` value ('native' marks UIKit 2). Load-bearing for
+   * manual-packaged resources: a prebuilt bundle can't be sniffed for
+   * @forge/react, so UI Kit vs Custom UI is decided by this manifest flag.
+   */
+  render?: string;
   /** Icon URL or resource reference (e.g. "resource:main;icons/icon.svg" or absolute URL) */
   icon?: string;
-  /** For jira:globalBackgroundScript — which experiences this script runs on */
+  /**
+   * For a sub-module the parser splits out of one manifest module (a custom
+   * field's `--view` / `--edit`, a macro's `--view` / `--config`): that
+   * manifest module's key. `key` addresses the sub-module (render, the dev
+   * URL, MCP); `manifestKey` is what the platform reports as
+   * `context.moduleKey`, since Forge has one module with several entry
+   * points. Unset when `key` already is the manifest key — contextModuleKey().
+   */
+  manifestKey?: string;
+  /**
+   * For jira:globalBackgroundScript, the experiences the script runs on; for
+   * a custom field sub-module, the entry point's `experience` list.
+   */
   experience?: string[];
   // ── Custom Field Properties ──
   /** For jira:customField / jira:customFieldType / macro sub-modules */
-  viewMode?: 'view' | 'edit' | 'create' | 'config';
-  /** The data type of the custom field (number, string, user, etc.) */
-  fieldType?: string;
+  viewMode?: EntryPointName;
+  /**
+   * The field's data type as declared (`type:` — number, string, user, ...).
+   * Sim-internal: it picks the default `fieldValue` and the dev page badge.
+   * It is not `extension.fieldType`, which Forge fills with the field type's
+   * ARI (customFieldTypeAri in src/context.ts).
+   */
+  fieldDataType?: string;
   /** The key of the value function (computes field value from issue data) */
   valueFunctionKey?: string;
   /** Whether the field is read-only */
@@ -140,6 +267,9 @@ export interface ManifestUIModule {
   // ── Macro Properties ──
   /** For macro modules: true if the manifest uses simple/inline config (config: true or config: {} without resource) */
   inlineMacroConfig?: boolean;
+  // ── Dashboard Gadget Properties ──
+  /** `refreshable: false`: the app handles refreshes itself (JIRA_DASHBOARD_GADGET_REFRESH); unset is Jira's default reload. */
+  refreshable?: boolean;
 }
 
 /** Module types where `icon` is required per the Forge manifest schema */
@@ -272,7 +402,7 @@ export function getCompatibleBackgroundScripts(
 export const KNOWN_MODULE_TYPES = new Set([
   // Platform (product-agnostic)
   'function', 'consumer', 'scheduledTrigger', 'trigger', 'webtrigger',
-  'endpoint', 'action',
+  'preUninstall', 'endpoint', 'action',
   // App Events (Preview) — declares publishable custom events (key + name +
   // allowedRecipients), no code. Required by real Forge for appEvents.publish;
   // the delivered payload's `name` comes from this module (eval-10 F10).
@@ -346,12 +476,20 @@ export async function parseManifest(manifestPath: string): Promise<ParsedManifes
  */
 export function parseManifestContent(content: string): ParsedManifest {
   const raw = (parseYaml(content) ?? {}) as ForgeManifest;
-  const modules = raw.modules ?? {};
+  const modules: NonNullable<ForgeManifest['modules']> = raw.modules ?? {};
 
-  // Parse resources (top-level, not under modules)
+  // Parse resources (top-level, not under modules). Conditional spreads keep
+  // the historical minimal `{ key, path }` shape for resources that don't use
+  // the manual-packaging / multi-entry fields (some tests deep-equal it).
   const resources = new Map<string, ManifestResource>();
-  for (const res of (Array.isArray((raw as any).resources) ? (raw as any).resources : []) as any[]) {
-    resources.set(res.key, { key: res.key, path: res.path });
+  for (const res of (Array.isArray(raw.resources) ? raw.resources : []) as any[]) {
+    resources.set(res.key, {
+      key: res.key,
+      path: res.path,
+      ...(res.bundler !== undefined ? { bundler: res.bundler } : {}),
+      ...(res.entry !== undefined ? { entry: res.entry } : {}),
+      ...(res.tunnel !== undefined ? { tunnel: res.tunnel } : {}),
+    });
   }
 
   const warnings: ManifestWarning[] = [];
@@ -365,6 +503,15 @@ export function parseManifestContent(content: string): ParsedManifest {
       timeoutSeconds: fn.timeoutSeconds,
     });
   }
+  // One kind per function, from the module that binds it; the first binding
+  // wins. The kind decides the calling convention and who the function runs
+  // as (function-registry.ts), so it has to come from the manifest, not from
+  // which sim API happened to invoke the function.
+  const stampFunctionType = (key: string | undefined, type: ForgeFunctionType): void => {
+    if (!key) return;
+    const fn = functions.get(key);
+    if (fn && fn.type === undefined) fn.type = type;
+  };
 
   // Parse consumers.
   // Two documented shapes (eval-4 F3 — the v1 shape used to parse to
@@ -413,6 +560,13 @@ export function parseManifestContent(content: string): ParsedManifest {
     });
   }
 
+  // Parse pre-uninstall triggers: one function, no user
+  // (https://developer.atlassian.com/platform/forge/manifest-reference/modules/pre-uninstall-trigger/)
+  const preUninstalls: ManifestPreUninstall[] = [];
+  for (const pu of (Array.isArray(modules.preUninstall) ? modules.preUninstall : []) as any[]) {
+    preUninstalls.push({ key: pu.key, functionKey: pu.function });
+  }
+
   // Parse web triggers
   const webTriggers: ManifestWebTrigger[] = [];
   for (const wt of (Array.isArray(modules.webtrigger) ? modules.webtrigger : []) as any[]) {
@@ -455,17 +609,55 @@ export function parseManifestContent(content: string): ParsedManifest {
   // (they appear at the top level of modules: but don't render UI)
   const nonUIModuleTypes = new Set([
     'function', 'endpoint', 'consumer', 'scheduledTrigger',
-    'trigger', 'webtrigger', 'remote', 'sql', 'objectStore',
+    'trigger', 'webtrigger', 'preUninstall', 'remote', 'sql', 'objectStore',
   ]);
-
-  // Module types with nested resource patterns (view.resource / edit.resource)
-  const CUSTOM_FIELD_TYPES = new Set(['jira:customField', 'jira:customFieldType']);
 
   // Track command modules that reference existing pages (for dedup)
   const commandPageTargets: Array<{ key: string; title: string; targetPage: string; shortcut?: string }> = [];
 
   // Rovo actions
   const actions: ManifestAction[] = [];
+
+  // Functions a split module names, by type. The frames themselves come
+  // from the module-type registry (splitModule); the function kind is the
+  // parser's business (src/function-registry.ts).
+  const WORKFLOW_TYPES = new Set(['jira:workflowCondition', 'jira:workflowValidator', 'jira:workflowPostFunction']);
+  const registerModuleFunctions = (moduleType: string, mod: any, hasUI: boolean): void => {
+    const resolverFunctionKey: string | undefined = mod.resolver?.function;
+    if (CUSTOM_FIELD_MODULE_TYPES.has(moduleType)) {
+      // The value function runs without a user ("asUser isn't supported")
+      const valueFnKey = mod.value?.function || mod.view?.value?.function;
+      if (valueFnKey) {
+        if (!functions.has(valueFnKey)) {
+          functions.set(valueFnKey, { key: valueFnKey, handler: valueFnKey });
+        }
+        stampFunctionType(valueFnKey, 'customFieldValue');
+      }
+      return;
+    }
+    if (WORKFLOW_TYPES.has(moduleType)) {
+      // Register the direct function (workflowPostFunction has top-level `function`)
+      if (mod.function) {
+        const fnKey = mod.function;
+        if (!functions.has(fnKey)) {
+          functions.set(fnKey, { key: fnKey, handler: fnKey });
+        }
+        stampFunctionType(fnKey, 'workflow');
+      }
+      if (resolverFunctionKey && !functions.has(resolverFunctionKey)) {
+        functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
+      }
+      if (!hasUI) {
+        // No UI resources — the function is still invocable; say so.
+        const exprInfo = mod.expression ? ` (expression: ${mod.expression.substring(0, 50)}...)` : '';
+        console.log(`  ℹ️  Workflow ${moduleType.split(':')[1]} "${mod.key}" — no config UI, function-only${exprInfo}`);
+      }
+      return;
+    }
+    if (moduleType === 'macro' && resolverFunctionKey && !functions.has(resolverFunctionKey)) {
+      functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
+    }
+  };
 
   for (const [moduleType, moduleDefs] of Object.entries(modules)) {
     if (nonUIModuleTypes.has(moduleType)) continue;
@@ -532,8 +724,9 @@ export function parseManifestContent(content: string): ParsedManifest {
 
         // Register the action function
         if (!functions.has(functionKey)) {
-          functions.set(functionKey, { key: functionKey, handler: functionKey, type: 'action' });
+          functions.set(functionKey, { key: functionKey, handler: functionKey });
         }
+        stampFunctionType(functionKey, 'action');
 
         // Track as an action
         actions.push({
@@ -567,209 +760,27 @@ export function parseManifestContent(content: string): ParsedManifest {
       continue;
     }
 
-    // ── Workflow modules: create/edit/view config UIs + function invocation ──
-    const WORKFLOW_TYPES = new Set(['jira:workflowCondition', 'jira:workflowValidator', 'jira:workflowPostFunction']);
-    if (WORKFLOW_TYPES.has(moduleType)) {
+    // ── JQL functions: function-only, no UI. Not the UIKit 1 `function:`
+    // shape, so they must not draw that warning below.
+    if (moduleType === 'jira:jqlFunction') {
       for (const mod of moduleDefs as any[]) {
-        if (!mod.key) continue;
-        const baseName = typeof mod.name === 'string' ? mod.name : mod.name?.i18n || mod.key;
-        const resolverFunctionKey = mod.resolver?.function;
-        const endpointKey = mod.resolver?.endpoint;
-
-        // Extract create/edit/view resources as sub-modules
-        const viewModes = [
-          { mode: 'create', resource: mod.create?.resource },
-          { mode: 'edit', resource: mod.edit?.resource },
-          { mode: 'view', resource: mod.view?.resource },
-        ] as const;
-
-        let hasAnyResource = false;
-        for (const { mode, resource } of viewModes) {
-          if (!resource) continue;
-          hasAnyResource = true;
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--${mode}`,
-            title: `${baseName} (${mode.charAt(0).toUpperCase() + mode.slice(1)})`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: resource,
-            viewMode: mode,
-          });
-        }
-
-        // If no resources at all, skip UI — it's function/expression only
-        // Still register the function for invocation
-
-        // Register the direct function (workflowPostFunction has top-level `function`)
-        if (mod.function) {
-          const fnKey = mod.function;
-          if (!functions.has(fnKey)) {
-            functions.set(fnKey, { key: fnKey, handler: fnKey, type: 'workflow' });
-          }
-        }
-
-        // Register resolver function if present
-        if (resolverFunctionKey && !functions.has(resolverFunctionKey)) {
-          functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
-        }
-
-        // Store expression and errorMessage metadata on the module for invocation context
-        if (!hasAnyResource) {
-          // No UI resources — but we still want this function to be invocable
-          // Log it so devs know it's registered
-          const exprInfo = mod.expression ? ` (expression: ${mod.expression.substring(0, 50)}...)` : '';
-          console.log(`  ℹ️  Workflow ${moduleType.split(':')[1]} "${mod.key}" — no config UI, function-only${exprInfo}`);
-        }
+        stampFunctionType(mod?.function, 'jqlFunction');
       }
       continue;
     }
 
-    // ── Custom field modules: extract view/edit as separate sub-modules ──
-    if (CUSTOM_FIELD_TYPES.has(moduleType)) {
+    // ── Split modules: a main resource and/or nested entry points (custom
+    //    fields, macros, workflow rules). The module-type registry says what
+    //    the frames are; the parser registers the module's functions.
+    //    docs/reference/module-types.md
+    const descriptor = moduleTypeDescriptor(moduleType);
+    if (descriptor && splitsFrames(descriptor)) {
       for (const mod of moduleDefs as any[]) {
         if (!mod.key) continue;
-        const baseName = mod.name
-          ? (typeof mod.name === 'string' ? mod.name : mod.name.i18n || mod.key)
-          : mod.key;
-        const resolver = mod.resolver?.function || mod.resolver?.endpoint;
-        const resolverFunctionKey = mod.resolver?.function;
-        const endpointKey = mod.resolver?.endpoint;
-        const valueFnKey = mod.value?.function || mod.view?.value?.function;
-
-        // View sub-module
-        const viewResource = mod.view?.resource || mod.resource;
-        if (viewResource) {
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--view`,
-            title: `${baseName} (View)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: viewResource,
-            viewMode: 'view',
-            fieldType: mod.type,
-            valueFunctionKey: valueFnKey,
-            readOnly: mod.readOnly === true,
-          });
-        }
-
-        // Edit sub-module (optional — not all custom fields have edit UI)
-        const editResource = mod.edit?.resource;
-        if (editResource) {
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--edit`,
-            title: `${baseName} (Edit)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: editResource,
-            viewMode: 'edit',
-            fieldType: mod.type,
-            readOnly: mod.readOnly === true,
-          });
-        }
-
-        // Register value function as a resolver if present
-        if (valueFnKey) {
-          const existing = functions.get(valueFnKey);
-          if (!existing) {
-            functions.set(valueFnKey, { key: valueFnKey, handler: valueFnKey });
-          }
-        }
-
-        // Warn about missing experience — without it, Jira renders the
-        // built-in control instead of the custom view/edit UI
-        const viewExperience = mod.view?.experience;
-        const editExperience = mod.edit?.experience;
-        if (viewResource && (!Array.isArray(viewExperience) || viewExperience.length === 0)) {
-          warnings.push({
-            level: 'warning',
-            message: `Custom field "${mod.key}" has a view resource but no view.experience. ` +
-              `In Jira, this field will render the built-in control instead of your custom view UI. ` +
-              `Add view.experience (e.g. ["issue-view"]) to your manifest.`,
-          });
-        }
-        if (editResource && (!Array.isArray(editExperience) || editExperience.length === 0)) {
-          warnings.push({
-            level: 'warning',
-            message: `Custom field "${mod.key}" has an edit resource but no edit.experience. ` +
-              `In Jira, this field will render the built-in edit control instead of your custom edit UI. ` +
-              `Add edit.experience (e.g. ["issue-view", "issue-create", "issue-transition"]) to your manifest.`,
-          });
-        }
-      }
-      continue;
-    }
-
-    // ── Macro modules: extract optional config sub-module ──
-    // Macros without config keep their flat module shape (key = mod.key).
-    // Macros with `config.resource` split into --view + --config sub-modules,
-    // mirroring the custom field view/edit pattern.
-    if (moduleType === 'macro') {
-      for (const mod of moduleDefs as any[]) {
-        if (!mod.key) continue;
-        const baseTitle = typeof mod.title === 'string'
-          ? mod.title
-          : (mod.title?.i18n || mod.key);
-        const resolverFunctionKey = mod.resolver?.function;
-        const endpointKey = mod.resolver?.endpoint;
-
-        const configField = mod.config;
-        const configResource = configField && typeof configField === 'object' ? configField.resource : undefined;
-        const hasInlineConfig = configField === true ||
-          (configField && typeof configField === 'object' && !configResource);
-
-        if (configResource && mod.resource) {
-          // Custom config: split into --view + --config sub-modules
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--view`,
-            title: `${baseTitle} (View)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: mod.resource,
-            viewMode: 'view',
-            icon: mod.icon,
-          });
-          uiModules.push({
-            type: moduleType,
-            key: `${mod.key}--config`,
-            title: `${baseTitle} (Config)`,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: configResource,
-            viewMode: 'config',
-            icon: (configField && typeof configField === 'object' ? configField.icon : undefined) || mod.icon,
-          });
-        } else if (mod.resource) {
-          // No config or inline config — keep the flat shape for backward compat
-          uiModules.push({
-            type: moduleType,
-            key: mod.key,
-            title: baseTitle,
-            resolverFunctionKey,
-            endpointKey,
-            resourceKey: mod.resource,
-            icon: mod.icon,
-            inlineMacroConfig: hasInlineConfig || undefined,
-          });
-        }
-
-        if (hasInlineConfig) {
-          warnings.push({
-            level: 'info',
-            message: `Macro "${mod.key}" uses inline config (config: ${configField === true ? 'true' : '{}'}). ` +
-              `forge-sim captures the second ForgeDoc tree from ForgeReconciler.addConfig() and shows ` +
-              `View/Config tabs inside the iframe. Submitting the config form stores the payload and ` +
-              `re-renders the view so useConfig() returns the new values.`,
-          });
-        }
-
-        // Register resolver function if present
-        if (resolverFunctionKey && !functions.has(resolverFunctionKey)) {
-          functions.set(resolverFunctionKey, { key: resolverFunctionKey, handler: resolverFunctionKey });
-        }
+        const split = splitModule(descriptor, moduleType, mod);
+        uiModules.push(...split.frames);
+        warnings.push(...split.warnings);
+        registerModuleFunctions(moduleType, mod, split.frames.length > 0);
       }
       continue;
     }
@@ -787,13 +798,16 @@ export function parseManifestContent(content: string): ParsedManifest {
         );
       }
 
+      const titleI18nKey = typeof mod.title?.i18n === 'string' ? mod.title.i18n : undefined;
       const uiModule: ManifestUIModule = {
         type: moduleType,
         key: mod.key,
-        title: mod.title,
+        title: typeof mod.title === 'string' ? mod.title : titleI18nKey,
+        ...(titleI18nKey ? { titleI18nKey } : {}),
         resolverFunctionKey: mod.resolver?.function,
         endpointKey: mod.resolver?.endpoint,
         resourceKey: mod.resource,
+        ...(typeof mod.render === 'string' ? { render: mod.render } : {}),
       };
       // Parse icon
       if (mod.icon) {
@@ -804,6 +818,28 @@ export function parseManifestContent(content: string): ParsedManifest {
         uiModule.experience = mod.experience;
       }
       uiModules.push(uiModule);
+    }
+  }
+
+  // Multi-entry resource references use the slash syntax
+  // (`resource: <resource-key>/<entry-key>`). Resource keys themselves can't
+  // contain '/' (schema pattern ^[a-zA-Z0-9_-]+$), so a slash always marks an
+  // entry reference. Split here, after every module branch above, so all of
+  // them get it uniformly.
+  for (const mod of uiModules) {
+    const ref = mod.resourceKey;
+    if (ref === undefined) continue;
+    const slash = ref.indexOf('/');
+    if (slash === -1) continue;
+    mod.resourceKey = ref.slice(0, slash);
+    mod.entryKey = ref.slice(slash + 1);
+  }
+  for (const action of actions) {
+    const ref = action.configResourceKey;
+    if (ref !== undefined && ref.includes('/')) {
+      // Entry selection for action config UIs rides on the uiModules entry
+      // above; the action record only needs the resource lookup key.
+      action.configResourceKey = ref.slice(0, ref.indexOf('/'));
     }
   }
 
@@ -1050,7 +1086,7 @@ export function parseManifestContent(content: string): ParsedManifest {
   }
 
   // ── Manifest Validation ──────────────────────────────────────────────
-  const VALID_RUNTIME_NAMES = ['nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
+  const VALID_RUNTIME_NAMES = ['nodejs26.x', 'nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
 
   // app.runtime is required (legacy sandbox runtime is deprecated)
   if (!raw.app?.runtime) {
@@ -1107,6 +1143,22 @@ export function parseManifestContent(content: string): ParsedManifest {
     }
   }
 
+  // Manual packaging (app.package). Atlassian removed the TypeScript bundler
+  // when manual packaging hit Preview; @forge/manifest 13.7 dropped it from
+  // the enum, so the type no longer admits 'typescript' and the comparison
+  // needs the widening. The check stays: the manifest is user-authored YAML,
+  // and a stale one still says it. The platform rejects it; so do we.
+  if ((raw.app?.package?.bundler as string | undefined) === 'typescript') {
+    warnings.push({
+      level: 'error',
+      message: `app.package.bundler "typescript" was removed from Forge ` +
+        `(the TypeScript bundler EAP ended when manual packaging reached Preview). ` +
+        `Compile your code yourself and use manual packaging instead:\n` +
+        `  app:\n    package:\n      bundler: manual@2026\n      path: dist\n` +
+        `See https://developer.atlassian.com/platform/forge/manifest-reference/packaging/`,
+    });
+  }
+
   // Check for runtime version mismatch with local Node
   if (raw.app?.runtime?.name && VALID_RUNTIME_NAMES.includes(raw.app.runtime.name)) {
     const manifestMajor = parseInt(raw.app.runtime.name.replace('nodejs', '').replace('.x', ''), 10);
@@ -1126,6 +1178,50 @@ export function parseManifestContent(content: string): ParsedManifest {
     console.log(`  ℹ️  Command "${cmd.key}" → opens module "${cmd.targetPage}"${shortcutInfo}`);
   }
 
+  for (const t of triggers) stampFunctionType(t.functionKey, 'trigger');
+  for (const st of scheduledTriggers) stampFunctionType(st.functionKey, 'scheduledTrigger');
+  for (const wt of webTriggers) stampFunctionType(wt.functionKey, 'webTrigger');
+  for (const c of consumers) stampFunctionType(c.functionKey, 'consumer');
+  for (const pu of preUninstalls) stampFunctionType(pu.functionKey, 'preUninstall');
+  for (const m of uiModules) stampFunctionType(m.resolverFunctionKey, 'resolver');
+
+  // `translations:` — kept as written; the upstream validator (manifest-
+  // validation.ts) checks locale codes, duplicate keys, fallback targets,
+  // that every file parses and that the default locale translates every
+  // `i18n:` key a module uses. The two checks here are the ones whose fix is
+  // a snippet: no resources, and no default locale to fall back to.
+  let translations: ManifestTranslations | null = null;
+  const rawTranslations = (raw as { translations?: unknown }).translations;
+  if (rawTranslations && typeof rawTranslations === 'object') {
+    const t = rawTranslations as { resources?: unknown; fallback?: unknown };
+    const resources = (Array.isArray(t.resources) ? t.resources : [])
+      .filter((r): r is { key: string; path: string } =>
+        !!r && typeof r === 'object' && typeof (r as any).key === 'string' && typeof (r as any).path === 'string')
+      .map((r) => ({ key: r.key, path: r.path }));
+    const fallback = (t.fallback && typeof t.fallback === 'object' ? t.fallback : {}) as ManifestTranslations['fallback'];
+    if (resources.length === 0) {
+      warnings.push({
+        level: 'error',
+        message:
+          'translations.resources must list at least one locale file. Add:\n' +
+          'translations:\n  resources:\n    - key: en-US\n      path: locales/en-US.json\n  fallback:\n    default: en-US',
+      });
+    }
+    if (typeof fallback.default !== 'string') {
+      warnings.push({
+        level: 'error',
+        message:
+          'translations.fallback.default is required: the locale used when a translation is missing. Add:\n' +
+          `translations:\n  fallback:\n    default: ${resources[0]?.key ?? 'en-US'}`,
+      });
+    }
+    translations = { resources, fallback };
+  }
+
+  const scopeMap = !Array.isArray(raw.permissions?.scopes) && raw.permissions?.scopes && typeof raw.permissions.scopes === 'object'
+    ? (raw.permissions.scopes as Record<string, { allowImpersonation?: boolean } | null | undefined>)
+    : undefined;
+
   return {
     raw,
     functions,
@@ -1135,7 +1231,22 @@ export function parseManifestContent(content: string): ParsedManifest {
     scheduledTriggers,
     uiModules,
     webTriggers,
-    permissions: raw.permissions?.scopes ?? [],
+    preUninstalls,
+    // Scopes come in two schema shapes: the classic string array, and a map
+    // of scope name → { allowImpersonation } (RFC-149 user impersonation).
+    // Either way the scope names are what the sim consumes.
+    permissions: Array.isArray(raw.permissions?.scopes)
+      ? raw.permissions.scopes.filter((s): s is string => typeof s === 'string')
+      : scopeMap
+        ? Object.keys(scopeMap)
+        : [],
+    impersonationScopes: scopeMap
+      ? Object.entries(scopeMap).filter(([, v]) => v?.allowImpersonation === true).map(([k]) => k)
+      : [],
+    externalPermissions:
+      raw.permissions?.external && typeof raw.permissions.external === 'object' && !Array.isArray(raw.permissions.external)
+        ? raw.permissions.external
+        : {},
     remotes,
     endpoints,
     authProviders,
@@ -1143,5 +1254,9 @@ export function parseManifestContent(content: string): ParsedManifest {
     commandPageTargets,
     actions,
     entities,
+    // Tolerates partial manifests: getHandlersDirectory only reads
+    // app?.package and falls back to 'src'.
+    handlersDirectory: getHandlersDirectory(raw),
+    translations,
   };
 }

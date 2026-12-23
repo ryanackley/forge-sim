@@ -23,6 +23,15 @@ describe('SimulatedForgeSQL', () => {
     expect(sim.sql.port).toBeGreaterThan(0);
   });
 
+  it('takes connections on the classic port only: the X Protocol plugin is off', async () => {
+    // mysqld binds the classic port to 127.0.0.1, but an enabled X Protocol
+    // plugin listens on every interface. Nothing in the simulator uses it.
+    const rows = await sim.sql.query<{ PLUGIN_STATUS: string }>(
+      "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysqlx'",
+    );
+    expect(rows.map((r) => r.PLUGIN_STATUS)).toEqual(['DISABLED']);
+  });
+
   it('should execute raw queries directly', async () => {
     await sim.sql.query('CREATE TABLE IF NOT EXISTS test_direct (id INT PRIMARY KEY, name VARCHAR(255))');
     await sim.sql.query('INSERT INTO test_direct (id, name) VALUES (1, ?)', ['hello']);
@@ -87,13 +96,17 @@ describe('SimulatedForgeSQL', () => {
     expect(res.ok).toBe(false);
     expect(res.status).toBe(400);
     const data = await res.json();
-    expect(data.code).toBeDefined();
-    expect(data.message).toContain('nonexistent_table_xyz');
+    // Forge's envelope: the native error rides under debug.
+    expect(data.code).toBe('SQL_EXECUTION_ERROR');
+    expect(data.message).toBe('Unknown SQL execution error');
+    expect(data.debug.code).toBe('ER_NO_SUCH_TABLE');
+    expect(data.debug.sqlMessage).toContain('nonexistent_table_xyz');
+    expect(data.suggestion).toContain('migrations');
   });
 
   it('should work through __fetchProduct shim', async () => {
     // Import the shim's __fetchProduct
-    const { __fetchProduct } = await import('../shims/forge-api.js');
+    const { __fetchProduct } = await import('@forge/api');
 
     // __fetchProduct with sql descriptor returns a fetch function
     const fetchFn = __fetchProduct({ provider: 'app', remote: 'sql', type: 'sql' });
@@ -220,6 +233,22 @@ describe('SimulatedForgeSQL', () => {
       expect(sim.sql.port).toBeGreaterThan(0);
     });
 
+    it('drops views and routines too, so a redeploy can recreate them', async () => {
+      await sim.sql.query('CREATE TABLE IF NOT EXISTS reset_base (id INT PRIMARY KEY)');
+      await sim.sql.query('CREATE VIEW reset_view AS SELECT id FROM reset_base');
+      await sim.sql.query('CREATE PROCEDURE reset_proc() SELECT 1');
+      await sim.sql.reset();
+      const left = await sim.sql.query<{ n: number }>(
+        "SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'forge_app') + " +
+        "(SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = 'forge_app') AS n",
+      );
+      expect(Number(left[0].n)).toBe(0);
+      // The next deploy's migration would run exactly this.
+      await sim.sql.query('CREATE TABLE reset_base (id INT PRIMARY KEY)');
+      await sim.sql.query('CREATE VIEW reset_view AS SELECT id FROM reset_base');
+      await sim.sql.reset();
+    });
+
     it('sim.reset() also drops SQL tables', async () => {
       // Top-level sim.reset should propagate to SQL.
       await sim.sql.query('CREATE TABLE IF NOT EXISTS reset_top (id INT PRIMARY KEY)');
@@ -233,6 +262,21 @@ describe('SimulatedForgeSQL', () => {
       // Table is gone — querying should error
       await expect(sim.sql.query('SELECT id FROM reset_top')).rejects.toThrow();
       expect(sim.sql.isRunning).toBe(true);
+    });
+
+    it('stop() during a start still in flight waits for it, then stops the server', async () => {
+      // A test hook that times out mid-start leaves start() running while
+      // afterAll calls stop(). The stop must not return before there is a
+      // server to stop.
+      const freshSim = createSimulator();
+      const starting = freshSim.sql.start();
+      expect(freshSim.sql.isRunning).toBe(false);
+
+      await freshSim.sql.stop();
+      await starting;
+
+      expect(freshSim.sql.isRunning).toBe(false);
+      expect(freshSim.sql.port).toBeNull();
     });
 
     it('sql.reset() is a no-op when server has not been started', async () => {

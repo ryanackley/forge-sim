@@ -26,7 +26,10 @@ import type { DevServer } from '../dev-server.js';
 import { buildDefaultContext } from '../context.js';
 import { WebSocket } from 'ws';
 
-const CTX_ECHO_DIR = new URL('./fixtures/ctx-echo', import.meta.url).pathname;
+// A macro with a custom config resource: `survey--view` / `survey--config`.
+// The dev server decides what a submit stores by the module's type in the
+// manifest (docs/reference/module-types.md), so the module must exist.
+const CUSTOM_DIR = new URL('./fixtures/macro-custom-config', import.meta.url).pathname;
 const INLINE_DIR = new URL('./fixtures/macro-inline-config', import.meta.url).pathname;
 
 function makeRpc(getWs: () => WebSocket) {
@@ -63,7 +66,7 @@ describe('Dev-server macro config round-trip — custom-config sub-module', () =
 
   beforeAll(async () => {
     sim = createSimulator();
-    await sim.deploy(CTX_ECHO_DIR);
+    await sim.deploy(CUSTOM_DIR);
     // Production always seeds a startup context (dev-command.ts builds
     // moduleContext via buildDefaultContext and passes it). The macro-config
     // read-back injection lives on that context branch, so mirror it here.
@@ -111,11 +114,11 @@ describe('Dev-server macro config round-trip — custom-config sub-module', () =
 
   it('a payload with no config key stores an empty object (defensive)', async () => {
     await rpc('viewSubmit', {
-      moduleKey: 'blank--config',
+      moduleKey: 'survey--config',
       submitTree: 'macroConfig',
       payload: {},
     });
-    const ctx = await rpc('getContext', { moduleKey: 'blank--view' });
+    const ctx = await rpc('getContext', { moduleKey: 'survey--view' });
     expect(ctx.extension.config).toEqual({});
   });
 });
