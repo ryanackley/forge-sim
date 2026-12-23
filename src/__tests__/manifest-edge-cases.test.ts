@@ -7,6 +7,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { parseManifestContent } from '../manifest.js';
 
 // ── 1. Malformed YAML ──────────────────────────────────────────────────
@@ -656,7 +658,7 @@ modules:
   });
 
   it('should accept valid runtime names', () => {
-    for (const name of ['nodejs24.x', 'nodejs22.x', 'nodejs20.x']) {
+    for (const name of ['nodejs26.x', 'nodejs24.x', 'nodejs22.x', 'nodejs20.x']) {
       const result = parseManifestContent(`
 app:
   id: test-app
@@ -686,6 +688,29 @@ modules:
     const runtimeWarnings = result.warnings.filter((w) => w.message.includes('Unknown runtime name'));
     expect(runtimeWarnings).toHaveLength(1);
     expect(runtimeWarnings[0].level).toBe('warning');
+  });
+
+  it('knows every runtime name the installed @forge/manifest schema accepts', () => {
+    // `definitions.AppSchema.properties.runtime.properties.name.enum` in the
+    // package's schema.json. A bump that adds a runtime fails here until the
+    // parser's own list has it too.
+    const require = createRequire(import.meta.url);
+    const schema = JSON.parse(readFileSync(require.resolve('@forge/manifest/schema.json'), 'utf8'));
+    const names: string[] = schema.definitions.AppSchema.properties.runtime.properties.name.enum;
+    expect(names).toContain('nodejs22.x');
+    for (const name of names) {
+      const result = parseManifestContent(`
+app:
+  id: test-app
+  runtime:
+    name: ${name}
+modules:
+  function:
+    - key: resolver
+      handler: index.handler
+`);
+      expect(result.warnings.filter((w) => w.message.includes('Unknown runtime name')), name).toEqual([]);
+    }
   });
 
   it('should warn on invalid architecture', () => {
@@ -850,7 +875,7 @@ modules:
     const localMajor = parseInt(process.versions.node.split('.')[0], 10);
     // Use the matching runtime name if it's a known Forge version, otherwise skip
     const matchingRuntime = `nodejs${localMajor}.x`;
-    const knownRuntimes = ['nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
+    const knownRuntimes = ['nodejs26.x', 'nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
     if (!knownRuntimes.includes(matchingRuntime)) return; // skip if local Node isn't a Forge version
     const result = parseManifestContent(`
 app:
@@ -868,7 +893,7 @@ modules:
 
   it('should return no warnings for fully valid manifest (matching local Node)', () => {
     const localMajor = parseInt(process.versions.node.split('.')[0], 10);
-    const knownRuntimes = ['nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
+    const knownRuntimes = ['nodejs26.x', 'nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
     const matchingRuntime = `nodejs${localMajor}.x`;
     // If local Node matches a known Forge runtime, expect zero warnings
     // Otherwise use nodejs24.x and expect only the mismatch warning

@@ -1086,7 +1086,7 @@ export function parseManifestContent(content: string): ParsedManifest {
   }
 
   // ── Manifest Validation ──────────────────────────────────────────────
-  const VALID_RUNTIME_NAMES = ['nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
+  const VALID_RUNTIME_NAMES = ['nodejs26.x', 'nodejs24.x', 'nodejs22.x', 'nodejs20.x'];
 
   // app.runtime is required (legacy sandbox runtime is deprecated)
   if (!raw.app?.runtime) {

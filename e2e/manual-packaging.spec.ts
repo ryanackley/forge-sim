@@ -11,9 +11,9 @@
  * rebuild on disk is picked up without a restart.
  *
  * Fixture: e2e/fixtures/manual-packaging-ui — a manual-packaged app (plain
- * CJS backend in out/ with @forge/resolver kept external, the supported
- * shape) whose frontend resources are built here with esbuild from
- * frontend/src/, exactly like a user running their build before `dev`.
+ * CJS backend in out/ that requires @forge/resolver from out/node_modules)
+ * whose frontend resources are built here with esbuild from frontend/src/,
+ * exactly like a user running their build before `dev`.
  * Product/remote responses come from the fixture's .forge-sim/mocks.json.
  */
 
@@ -22,6 +22,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startForgeSimDev, type DevServerInstance } from './helpers/forge-sim-harness';
+import { linkNodeModules } from '../src/__tests__/helpers/scratch-app';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
@@ -67,6 +68,10 @@ test.describe('Manual packaging: prebuilt UI Kit resources through forge-sim dev
   let server: DevServerInstance;
 
   test.beforeAll(async () => {
+    // Forge uploads only app.package.path, so a require from inside out/
+    // must resolve inside it. The fixture cannot check an install in, so
+    // out/node_modules is a link to the repo's (gitignored).
+    linkNodeModules(join(APP_DIR, 'out'));
     await writeFile(join(SRC, 'global.jsx'), GLOBAL_SRC_ORIGINAL, 'utf8');
     await buildAll();
     server = await startForgeSimDev({ appDir: APP_DIR, timeoutMs: 45_000 });

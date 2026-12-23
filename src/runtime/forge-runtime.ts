@@ -190,7 +190,7 @@ export function buildForgeRuntime(sim: ForgeSimulator): ForgeRuntime {
     // Required by the type but inert here: the token authenticates to Forge's
     // egress proxy, which doesn't exist locally. Only @forge/kvs reads it, and
     // only on its fast path, which stays off because `kvs` is absent below
-    // (see seam-registry.ts: kvs/proxy, when: 'import').
+    // (see seam-registry.ts: kvs/proxy).
     proxy: { token: 'sim-proxy-token', url: 'https://sim-proxy.invalid' },
     contextAri: (ctx.installContext as string | undefined) ?? `ari:cloud:jira::site/${cloudId}`,
     container: {

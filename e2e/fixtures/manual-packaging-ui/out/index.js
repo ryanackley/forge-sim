@@ -1,5 +1,5 @@
-// Manual-packaged backend: plain CJS, @forge/resolver kept EXTERNAL so the
-// simulator's CJS interception can inject its shim (the supported shape).
+// Manual-packaged backend: plain CJS that requires the real @forge/resolver
+// from out/node_modules, which the spec links before it starts the server.
 // tsc-compiled app code reads the default export off the CJS namespace.
 const Resolver = require('@forge/resolver').default;
 

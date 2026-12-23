@@ -268,11 +268,12 @@ describe('registry is pinned to verified versions', () => {
 /**
  * `when: 'import'` is the difference between "a getter backed by the invocation
  * store works" and "whatever is visible at import is frozen for the process".
- * It can't be derived from a grep, so it's asserted against the specific code
- * shapes that make it true. If upstream makes one of these lazy, the premise
- * behind the per-invocation runtime design has changed and we want to know.
+ * It can't be derived from a grep, so each `when` is asserted against the
+ * specific code shape that makes it true. If upstream moves a read from one
+ * side to the other, a premise behind the per-invocation runtime design has
+ * changed and we want to know.
  */
-describe('import-time reads are still import-time', () => {
+describe('when each runtime field is read', () => {
   const read = (p: string) => readFileSync(join(REPO_ROOT, 'node_modules', p), 'utf8');
 
   it('@forge/llm reads tracing eagerly, through a throwing __getRuntime()', () => {
@@ -293,20 +294,45 @@ describe('import-time reads are still import-time', () => {
     expect(RUNTIME_FIELDS.tracing.when).toBe('import');
   });
 
-  it('@forge/kvs picks its fetch client once, at module scope', () => {
+  it('@forge/kvs reads runtime.kvs on every call, not at import', () => {
     const src = read('@forge/kvs/out/index.js');
-    // The branch is taken when the client is built ...
+    // The client is still built once, at module scope ...
     expect(src).toMatch(/const\s+storageApi\s*=\s*new\s+\w+\.StorageApi\(getFetchClient\(\)\)/);
-    // ... gated on kvs.url + kvs.host ...
+    // ... but getFetchClient() returns the function straight away, and the
+    // runtime is read inside it, so each KVS call sees the invocation that
+    // makes it. (@forge/kvs 1.x read the runtime before returning, which
+    // froze the branch and the token for the life of the process.)
+    const client = src.slice(src.indexOf('function getFetchClient()'));
+    const returned = client.indexOf('return async function');
+    const runtimeRead = client.indexOf('global.__forge_runtime__');
+    expect(returned).toBeGreaterThan(-1);
+    expect(runtimeRead).toBeGreaterThan(returned);
+    // The fast path is gated on kvs.url + kvs.host, then reads proxy and
+    // tracing without a guard: a partly populated runtime would throw.
     expect(src).toMatch(/runtime\?\.kvs\?\.url\s*&&\s*runtime\?\.kvs\?\.host/);
-    // ... and the token/trace values are destructured into the closure there,
-    // which is what would freeze one invocation's values into every later call.
     expect(src).toMatch(/const\s*\{\s*proxy,\s*kvs,\s*tracing\s*\}\s*=\s*runtime/);
-    expect(RUNTIME_FIELDS.kvs.when).toBe('import');
+    expect(RUNTIME_FIELDS.kvs.when).toBe('call');
     expect(RUNTIME_FIELDS.kvs.plan).toBe('omit');
     // proxy is required by the ForgeRuntime type, so it's present-but-inert
     // (noop) rather than omitted; the kvs gate is what keeps it unread.
+    expect(RUNTIME_FIELDS.proxy.when).toBe('call');
     expect(RUNTIME_FIELDS.proxy.plan).toBe('noop');
+  });
+
+  it('@forge/kvs and @forge/sql leave the seam only when FORGE_LOCAL_STORAGE is "1"', () => {
+    // Both packages can send their requests to `forge tunnel`'s local storage
+    // through a third global, `globalThis.__forge_local_fetch__`, which the
+    // simulator does not install. That route is opt-in by environment
+    // variable (kvs/out/index.js:36, sql/out/sql.js:63); with it unset, every
+    // request goes to `__forge_fetch__`. If a bump drops or inverts the gate,
+    // KVS and SQL calls would stop reaching the simulator.
+    for (const file of ['@forge/kvs/out/index.js', '@forge/sql/out/sql.js']) {
+      const src = read(file);
+      expect(src, file).toMatch(
+        /if\s*\(process\.env\.FORGE_LOCAL_STORAGE\s*!==\s*'1'\)\s*return undefined;/,
+      );
+      expect(src.match(/__forge_local_fetch__/g) ?? [], file).toHaveLength(1);
+    }
   });
 
   it('the @forge/api internal i18n module still exposes resetTranslationsCache', () => {

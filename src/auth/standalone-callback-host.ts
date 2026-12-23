@@ -37,9 +37,10 @@ export interface CallbackHost {
  * Probe localhost:5173 for the forge-sim Tools API. If found, we reuse it.
  * Otherwise spin up a minimal callback-only server.
  *
- * Detection: the Tools API exposes `/__tools/api/manifest` which returns JSON
- * with an `appName` field. Plain "port 5173 in use" without forge-sim is
- * still treated as "can't bind" — we surface a clearer error in that case.
+ * Detection: the Tools API answers `/__tools/api/health` with
+ * `{ status: 'ok', deployed }` whatever the manifest holds. Plain "port 5173
+ * in use" without forge-sim is still treated as "can't bind" — we surface a
+ * clearer error in that case.
  */
 export async function ensureCallbackHost(opts: { port?: number } = {}): Promise<CallbackHost> {
   const port = opts.port ?? OAUTH_CALLBACK_PORT;
@@ -116,7 +117,7 @@ async function probeForgeSimDev(port: number): Promise<boolean> {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 500);
-    const res = await fetch(`http://localhost:${port}/__tools/api/manifest`, {
+    const res = await fetch(`http://localhost:${port}/__tools/api/health`, {
       signal: controller.signal,
     }).finally(() => clearTimeout(timeout));
 
@@ -124,8 +125,9 @@ async function probeForgeSimDev(port: number): Promise<boolean> {
     const ct = res.headers.get('content-type') ?? '';
     if (!ct.includes('application/json')) return false;
     const body = await res.json() as Record<string, any>;
-    // Tools API manifest endpoint always returns an object with `appName`.
-    return typeof body?.appName === 'string';
+    // The health endpoint's shape does not depend on the manifest: `app.name`
+    // is optional there, so a probe keyed on it misses most apps.
+    return body?.status === 'ok' && typeof body?.deployed === 'boolean';
   } catch {
     return false;
   }

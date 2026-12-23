@@ -106,7 +106,14 @@ export interface BridgeHost {
   // ── Telemetry / platform ─────────────────────────────────────────────
   trackObjectStoreAction(data: unknown): Promise<void>;
   getFrameId(): Promise<string>;
-  initFeatureFlags(user: unknown, config: unknown): Promise<void>;
+  /**
+   * The flag set the package's evaluator reads. It must be an object with a
+   * `feature_flags` object: out/featureFlags/featureFlags.js:7,23-25 rejects
+   * `initialize()` with 'Failed to load feature flags' for anything else.
+   * forge-sim has no flag backend, so the set is empty and every
+   * `checkFlag()` returns its default.
+   */
+  initFeatureFlags(user: unknown, config: unknown): Promise<{ feature_flags: Record<string, unknown> }>;
   isRovoEnabled(): Promise<boolean>;
   /** `null` = the host has published no preferences (the package's own documented answer). */
   getCookieConsentPreferences(): Promise<{ functional: boolean; analytics: boolean; marketing: boolean } | null>;

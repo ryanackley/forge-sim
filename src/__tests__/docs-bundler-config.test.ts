@@ -76,6 +76,17 @@ describe('package.json exports map — shim contract', () => {
     expect(PACKAGE_JSON.exports['.']).toBeDefined();
     expect(PACKAGE_JSON.exports['.'].require).toBeUndefined();
   });
+
+  it('"./setup" resolves under CommonJS conditions too (Jest resolves setupFiles that way)', () => {
+    // Jest looks up `setupFiles` entries with the conditions require / node /
+    // default, whatever mode the tests run in, and then loads the file it
+    // found as an ES module. With only an "import" condition the lookup
+    // fails with "Module forge-sim/setup in the setupFiles option was not
+    // found". "default" must come last: conditions match in key order.
+    const setup = PACKAGE_JSON.exports['./setup'];
+    expect(setup.default).toBe(setup.import);
+    expect(Object.keys(setup).at(-1)).toBe('default');
+  });
 });
 
 describe('docs/testing/README.md — bundler snippet drift', () => {

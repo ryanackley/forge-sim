@@ -197,6 +197,21 @@ export function extractHeadCarryover(html: string): string[] {
   return tags.sort((a, b) => a.index - b.index).map((t) => t.tag);
 }
 
+
+/**
+ * A URL on the dev server, for the startup banner: `base` joined to `path`
+ * with one slash.
+ *
+ * Vite reports its local URL with the base path on the end
+ * (`http://127.0.0.1:5173/`), and the fallback used when it reports none has
+ * no slash. A second slash is not harmless: the dev middleware parses
+ * `//__forge/jwks.json` as host `__forge` with path `/jwks.json`, so the JWKS
+ * route never matches.
+ */
+export function devServerUrl(base: string, path: string): string {
+  return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
+}
+
 /**
  * Startup hint pointing at the context-hydration flags (publish-gate F5).
  *
@@ -2000,7 +2015,7 @@ export async function devCommand(options: DevCommandOptions) {
     }
     console.log(`     ➜ WS:      ws://localhost:${wsPort}`);
     if (manifest.remotes.size > 0) {
-      console.log(`     ➜ JWKS:    ${localUrl}/__forge/jwks.json`);
+      console.log(`     ➜ JWKS:    ${devServerUrl(localUrl, '__forge/jwks.json')}`);
     }
     for (const line of [...contextHintLines(detectedModules, renderContext), ...unusedContextFlagLines(detectedModules, renderContext)]) {
       console.log(line);
@@ -2130,15 +2145,15 @@ export async function devCommand(options: DevCommandOptions) {
       viteServer.middlewares.use(objectStoreMiddleware);
     }
 
-    console.log(`     ➜ Tools:   ${localUrl}__tools/`);
+    console.log(`     ➜ Tools:   ${devServerUrl(localUrl, '__tools/')}`);
     if (manifest.webTriggers.length > 0) {
       for (const wt of manifest.webTriggers) {
-        console.log(`     ➜ Trigger: ${localUrl}__trigger/${wt.key}`);
+        console.log(`     ➜ Trigger: ${devServerUrl(localUrl, `__trigger/${wt.key}`)}`);
       }
     }
     console.log('');
     for (const mod of detectedModules) {
-      console.log(`     ➜ ${mod.module.key}: ${localUrl}module/${mod.module.key}/`);
+      console.log(`     ➜ ${mod.module.key}: ${devServerUrl(localUrl, `module/${mod.module.key}/`)}`);
     }
     console.log('');
     console.log(`     🔧 Source maps enabled — debug in Chrome DevTools`);

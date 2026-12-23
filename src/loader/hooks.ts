@@ -62,6 +62,18 @@ function warnUnansweredForgeImport(specifier: string): void {
   );
 }
 
+// forge-sim's own code, compiled (dist/) or run from source (src/): this file
+// is <package>/dist/loader/hooks.js or <package>/src/loader/hooks.ts. The
+// test tree is left out, because the fixture apps under it are apps.
+const OWN_PACKAGE_ROOT = pathToFileURL(pathResolve(dirname(fileURLToPath(import.meta.url)), '..', '..')).href;
+const OWN_CODE_ROOTS = [`${OWN_PACKAGE_ROOT}/dist/`, `${OWN_PACKAGE_ROOT}/src/`];
+const OWN_TEST_ROOT = `${OWN_PACKAGE_ROOT}/src/__tests__/`;
+
+function isForgeSimOwnCode(parentURL: string | undefined): boolean {
+  if (!parentURL || parentURL.startsWith(OWN_TEST_ROOT)) return false;
+  return OWN_CODE_ROOTS.some((root) => parentURL.startsWith(root));
+}
+
 // Extensions to try when resolving extensionless/directory imports from app code.
 // Forge apps are typically written for bundled environments (webpack) which handle
 // these automatically, but Node's native ESM resolver is strict.
@@ -199,7 +211,15 @@ export async function resolve(
   // can act on — the warning fired for apps that never import the package
   // (adversarial 1019 F11). Same direct-vs-transitive line the bundled
   // deploy path draws (deployer.ts unsimulatedForgeImports).
-  if (specifier.startsWith('@forge/') && !context.parentURL?.includes('/node_modules/')) {
+  //
+  // forge-sim's own imports get none either. It loads @forge/manifest to
+  // validate a manifest (src/manifest-validation.ts), and from a checkout or
+  // a linked install its files are not under node_modules.
+  if (
+    specifier.startsWith('@forge/') &&
+    !context.parentURL?.includes('/node_modules/') &&
+    !isForgeSimOwnCode(context.parentURL)
+  ) {
     const rootPkg = specifier.split('/').slice(0, 2).join('/');
     if (!PASSTHROUGH_OK.has(rootPkg)) warnUnansweredForgeImport(specifier);
   }

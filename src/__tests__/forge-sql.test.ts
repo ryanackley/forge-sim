@@ -23,6 +23,15 @@ describe('SimulatedForgeSQL', () => {
     expect(sim.sql.port).toBeGreaterThan(0);
   });
 
+  it('takes connections on the classic port only: the X Protocol plugin is off', async () => {
+    // mysqld binds the classic port to 127.0.0.1, but an enabled X Protocol
+    // plugin listens on every interface. Nothing in the simulator uses it.
+    const rows = await sim.sql.query<{ PLUGIN_STATUS: string }>(
+      "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysqlx'",
+    );
+    expect(rows.map((r) => r.PLUGIN_STATUS)).toEqual(['DISABLED']);
+  });
+
   it('should execute raw queries directly', async () => {
     await sim.sql.query('CREATE TABLE IF NOT EXISTS test_direct (id INT PRIMARY KEY, name VARCHAR(255))');
     await sim.sql.query('INSERT INTO test_direct (id, name) VALUES (1, ?)', ['hello']);
@@ -253,6 +262,21 @@ describe('SimulatedForgeSQL', () => {
       // Table is gone — querying should error
       await expect(sim.sql.query('SELECT id FROM reset_top')).rejects.toThrow();
       expect(sim.sql.isRunning).toBe(true);
+    });
+
+    it('stop() during a start still in flight waits for it, then stops the server', async () => {
+      // A test hook that times out mid-start leaves start() running while
+      // afterAll calls stop(). The stop must not return before there is a
+      // server to stop.
+      const freshSim = createSimulator();
+      const starting = freshSim.sql.start();
+      expect(freshSim.sql.isRunning).toBe(false);
+
+      await freshSim.sql.stop();
+      await starting;
+
+      expect(freshSim.sql.isRunning).toBe(false);
+      expect(freshSim.sql.port).toBeNull();
     });
 
     it('sql.reset() is a no-op when server has not been started', async () => {

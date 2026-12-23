@@ -108,6 +108,14 @@ export const BRIDGE_COMMANDS: Readonly<Record<string, BridgeCommandSpec>> = {
   requestTeamworkGraph: { source: 'requestTeamworkGraph/index.js', summary: 'Teamwork Graph query', unsupported: 'Teamwork Graph has no simulated backend' },
   fetchUserRecommendations: { source: 'fetch/index.js', summary: 'User recommendations service', unsupported: 'the user-recommendations service has no simulated backend' },
 
+  // ── Side panel ───────────────────────────────────────────────────────
+  // out/panel/panel.js:18,32. The package's own doc comment calls the panel
+  // "currently in development and ... not yet available", and it reports any
+  // rejection as BridgeAPIError('Unable to open panel.' / 'Unable to close
+  // panel.'), so that is what an app sees here.
+  openPanel: { source: 'panel/panel.js', summary: 'panel.open() — a resource in the product\'s side panel', unsupported: 'the product side panel is a host surface forge-sim does not render' },
+  closePanel: { source: 'panel/panel.js', summary: 'panel.close()', unsupported: 'the product side panel is a host surface forge-sim does not render' },
+
   // ── Cookie consent ───────────────────────────────────────────────────
   // Supported, answered `null`: out/cookieConsent/getCookieConsentPreferences.js
   // documents null as the answer when "the host has not published

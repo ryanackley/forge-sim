@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type { ManifestAuthProvider, ManifestRemote } from './types.js';
 import type { ExternalAuthAccount, ThirdPartyToken } from './auth/credentials.js';
 import { getOAuthCallbackRegistry } from './auth/oauth-callback-registry.js';
+import { openBrowser } from './open-browser.js';
 
 // ── Provider Secrets Config ─────────────────────────────────────────────────
 
@@ -529,7 +530,7 @@ export class ExternalAuthStore {
     if (this.onAuthUrl) {
       this.onAuthUrl(authUrl);
     } else {
-      openBrowserUrl(authUrl);
+      openBrowser(authUrl);
     }
 
     try {
@@ -569,9 +570,3 @@ function resolveField(obj: Record<string, any>, path: string): any {
   return current;
 }
 
-function openBrowserUrl(url: string): void {
-  const { exec } = require('node:child_process');
-  const cmd = process.platform === 'darwin' ? 'open' :
-    process.platform === 'win32' ? 'start' : 'xdg-open';
-  exec(`${cmd} "${url}"`);
-}

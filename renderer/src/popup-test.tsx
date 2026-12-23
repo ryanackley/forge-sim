@@ -39,35 +39,57 @@ function RawPopup() {
 
 // ── ForgeDoc with Popup ─────────────────────────────────────────────────
 
-const popupDoc: ForgeDoc = {
-  type: 'App',
-  props: {},
-  key: 'root',
-  children: [
-    {
-      type: 'Stack',
-      props: { space: 'space.200' },
-      key: 'stack-1',
-      children: [
-        {
-          type: 'Popup',
-          props: { placement: 'bottom-start', triggerText: 'ForgeDoc Popup' },
-          key: 'popup-1',
-          children: [
-            {
-              type: 'Text',
-              props: {},
-              key: 'popup-content',
-              children: [
-                { type: 'String', props: { text: 'Hello from ForgeDoc Popup!' }, key: 'popup-s', children: [] },
-              ],
-            },
-          ],
-        },
-      ],
-    },
-  ],
-};
+// The document @forge/react sends for a Popup: the app owns `isOpen`, and
+// `content` and `trigger` arrive as two named ContentWrapper children
+// (node_modules/@forge/react/out/components/popup.js).
+function ForgeDocPopup() {
+  const [open, setOpen] = useState(false);
+  const popupDoc: ForgeDoc = {
+    type: 'App',
+    props: {},
+    key: 'root',
+    children: [
+      {
+        type: 'Popup',
+        props: { placement: 'bottom-start', isOpen: open, onClose: () => setOpen(false) },
+        key: 'popup-1',
+        children: [
+          {
+            type: 'ContentWrapper',
+            props: { name: 'content' },
+            key: 'popup-content',
+            children: [
+              {
+                type: 'Box',
+                props: { padding: 'space.200' },
+                key: 'popup-box',
+                children: [
+                  { type: 'String', props: { text: 'Hello from ForgeDoc Popup!' }, key: 'popup-s', children: [] },
+                ],
+              },
+            ],
+          },
+          {
+            type: 'ContentWrapper',
+            props: { name: 'trigger' },
+            key: 'popup-trigger',
+            children: [
+              {
+                type: 'Button',
+                props: { appearance: 'primary', onClick: () => setOpen(!open) },
+                key: 'popup-button',
+                children: [
+                  { type: 'String', props: { text: 'ForgeDoc Popup' }, key: 'popup-button-s', children: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  return <ForgeDocRenderer doc={popupDoc} />;
+}
 
 // ── App ─────────────────────────────────────────────────────────────────
 
@@ -104,7 +126,7 @@ function App() {
           borderRadius: '8px', boxShadow: '0 1px 3px rgba(0,0,0,0.1)',
         }}>
           <h3 style={{ margin: '0 0 16px', color: '#172b4d' }}>2. ForgeDocRenderer</h3>
-          <ForgeDocRenderer doc={popupDoc} />
+          <ForgeDocPopup />
         </div>
       </div>
     </div>

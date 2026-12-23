@@ -619,7 +619,7 @@ export async function bundleEntries(opts: BundleOptions): Promise<BundleResult> 
  * Import one entry's own output and return its module namespace. Backend
  * bundles are CJS and go through `require()` — Node's own CJS loader
  * (vite-node never sees them), and the file lands in `require.cache` where
- * the next deploy's clearAppRequireCache() can EVICT it. The old ESM output
+ * the next deploy's clearRequireCacheUnder() can EVICT it. The old ESM output
  * was pinned in Node's module registry for the life of the process —
  * measured at ~280 KB to several MB per redeploy depending on how much
  * @forge/* was inlined. Frontend bundles stay ESM module scripts and keep

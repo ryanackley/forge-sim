@@ -488,25 +488,35 @@ export async function resolveHandlerFile(
 }
 
 /**
- * Drop every CommonJS module cached from inside `appDir`.
+ * Drop every CommonJS module cached from inside `dir`.
  *
- * Manual-packaged handlers are imported without bundling, so the `?t=` query
- * only cache-busts the ESM wrapper of the entry file — a CJS handler and its
- * transitive requires live in the shared require cache and would survive
- * redeploys, silently serving stale code. Clearing the app's slice of the
- * cache before each deploy restores the bundle path's edit-and-redeploy
- * semantics for CJS. (Native ESM files inside the package dir have no
- * clearable cache — a known limitation documented in the manual-packaging
- * docs.)
+ * A deploy calls this for the directories whose modules it loaded last time,
+ * so a redeploy runs fresh code and the old module graph is released:
+ *
+ *   - `<app>/.forge-sim/bundles/`, where the previous deploy's `bundle.cjs`
+ *     lives (importEntry in src/bundler.ts loads it through `require`);
+ *   - `app.package.path` of a manual-packaged app. Its handlers are imported
+ *     without bundling, so the `?forge-sim-deploy=` query only cache-busts
+ *     the ESM wrapper of the entry file: a CJS handler and what it requires
+ *     live in the shared require cache and would be served stale. (Native
+ *     ESM files inside the package dir have no clearable cache, a limitation
+ *     the manual-packaging docs describe.)
+ *
+ * Never the app directory as a whole. In a real project that holds
+ * `node_modules`, and with it whatever the process already loaded from
+ * there: a test file's React, for one. Evict that and the next
+ * `require('react')` builds a second React while the ES module loader keeps
+ * the first, so a render fails with "Cannot read properties of null (reading
+ * 'useState')".
  */
-export function clearAppRequireCache(appDir: string): void {
+export function clearRequireCacheUnder(dir: string): void {
   const require = createRequire(import.meta.url);
   // require.cache keys are realpaths (Node resolves symlinks for CJS cache
   // identity), so match against both the given dir and its realpath — on
   // macOS, tmpdir() hands out /var/... while the cache holds /private/var/...
-  const prefixes = new Set([appDir]);
+  const prefixes = new Set([dir]);
   try {
-    prefixes.add(realpathSync(appDir));
+    prefixes.add(realpathSync(dir));
   } catch {}
   for (const key of Object.keys(require.cache)) {
     for (const p of prefixes) {
@@ -1049,12 +1059,15 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
     // directory is all Forge uploads.
     interceptCjsForgeRequires(absDir, join(absDir, manifest.handlersDirectory));
   }
-  // Evict the app's CJS trees from require.cache — the previous deploy's
-  // bundle.cjs under .forge-sim/bundles/ (default packaging) and the app's
-  // own files (manual packaging). This is what makes a redeploy actually
-  // RELEASE the old module graph; the fresh-URL ESM output this replaced was
-  // retained for the life of the process (Node's ESM registry never evicts).
-  clearAppRequireCache(absDir);
+  // Evict what the previous deploy loaded through require: its bundle.cjs
+  // under .forge-sim/bundles/, and for manual packaging the package
+  // directory, which is loaded as it is. This is what makes a redeploy
+  // actually RELEASE the old module graph; the fresh-URL ESM output this
+  // replaced was retained for the life of the process (Node's ESM registry
+  // never evicts). The rest of the app directory is left alone, its
+  // node_modules above all: see clearRequireCacheUnder.
+  clearRequireCacheUnder(deployBundleDir(absDir));
+  if (manualPackaging) clearRequireCacheUnder(join(absDir, manifest.handlersDirectory));
 
   // 3. Load each function module
   const handlerExports = new Map<string, any>();
@@ -1160,7 +1173,7 @@ export async function deploy(sim: ForgeSimulator, appDir: string, options: Deplo
         if (manualPackaging) {
           // As-is import — no esbuild. The query string busts the ESM cache
           // for the entry across deploys; CJS trees were already evicted via
-          // clearAppRequireCache above.
+          // clearRequireCacheUnder above.
           const fileUrl = pathToFileURL(filePath).href +
             `?forge-sim-deploy=${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
           mod = await import(fileUrl);

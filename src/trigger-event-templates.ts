@@ -3,12 +3,9 @@
  *
  * First cut: Confluence product events only.
  *
- * Templates are shaped to be merged into forge-sim's trigger invocation wrapper:
- *   { event: eventName, ...samplePayload }
- *
- * We also include Atlassian's documented `eventType` field in the sample payloads,
- * because real Forge event payloads include it even though forge-sim injects `event`
- * separately today.
+ * A template's `samplePayload` is what `sim.fireTrigger(event, samplePayload)`
+ * hands the trigger function, whole. Each carries Atlassian's documented
+ * `eventType`, except the life cycle events, whose payload has none.
  */
 
 export interface TriggerEventTemplate {
@@ -322,7 +319,6 @@ const FOLDER_CONTENT = makeContent('folder', 'Product ops folder');
 
 const PAGE_OR_LIVE_NOTES = [
   'This event name is shared by pages and live docs. Live-doc payloads add `content.subType = "live"` (and `prevContent.subType` for moved events).',
-  'Docs describe these payloads with `eventType`; forge-sim injects the selected event separately as `event`.',
 ];
 
 const CONTENT_TREE_NOTES = [
@@ -1427,7 +1423,7 @@ const APP_LIFECYCLE_INSTALLER_ACCOUNT_ID = '4ad9aa0c52dc1b420a791d12';
 
 const APP_LIFECYCLE_NOTES = [
   'Unlike Jira/Confluence events, app lifecycle event payloads do NOT include an `eventType` field.',
-  'The event name is only available as the first argument to your handler function, not in the payload.',
+  'Nothing in the payload names the event. To tell an install from an upgrade, subscribe a separate function to each.',
 ];
 
 const APP_LIFECYCLE_TRIGGER_EVENT_TEMPLATES: TriggerEventTemplate[] = [

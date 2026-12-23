@@ -75,6 +75,49 @@ export interface ConsumerRegistration {
   timeoutSeconds?: number;
 }
 
+/**
+ * The first argument a trigger function receives for `eventName`.
+ *
+ * Forge's payload names its event as `eventType`: every product event's
+ * payload table lists it, and so does a custom app event's
+ * (https://developer.atlassian.com/platform/forge/events-reference/app-events/).
+ * A handler subscribed to several events tells them apart by it, so a
+ * payload fired with only the fields a test cares about still carries it.
+ * The life cycle events are the exception: their documented payload has no
+ * `eventType` (https://developer.atlassian.com/platform/forge/events-reference/life-cycle/).
+ * `data` wins, so a caller can fire a payload exactly as it wrote it.
+ */
+export function triggerEventPayload(eventName: string, data: Record<string, unknown>): Record<string, unknown> {
+  if (eventName.startsWith('avi:forge:')) return { ...data };
+  return { eventType: eventName, ...data };
+}
+
+/**
+ * An invoke payload as the function receives it.
+ *
+ * On Forge the caller and the function are separate processes, and the
+ * payload crosses between them as JSON: a `Date` arrives as a string, a
+ * `Map` as `{}`, `NaN` as `null`, an `undefined` field not at all, and the
+ * function gets a copy it can change without touching the caller's object.
+ * The browser host sends the payload over its socket as JSON already; this
+ * gives an in-process invoke, from a test or from a headless render, the
+ * same thing. An absent payload stays absent.
+ */
+export function wireInvokePayload(functionKey: string, payload: unknown): unknown {
+  if (payload === undefined) return undefined;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(payload);
+  } catch (err) {
+    throw new Error(
+      `sim.invoke("${functionKey}"): the payload cannot be sent as JSON ` +
+      `(${err instanceof Error ? err.message : String(err)}). ` +
+      `On Forge an invoke payload reaches the function as JSON.`,
+    );
+  }
+  return text === undefined ? undefined : JSON.parse(text);
+}
+
 export function invocationBudgetSeconds(type: string, timeoutSeconds?: number): number {
   const base = INVOCATION_LIMITS[type] ?? 25;
   if (timeoutSeconds === undefined || (type !== 'scheduledTrigger' && type !== 'consumer')) return base;
@@ -340,11 +383,15 @@ export class ForgeSimulator {
    */
   setAppDir(dir: string): void {
     this.appDir = dir;
+    this.ui.forgetResolvedResources();
   }
 
   loadManifestData(manifest: ParsedManifest): void {
     this.manifest = manifest;
     this.moduleRouting.clear();
+    // The file each module's resource resolved to came from the manifest
+    // this one replaces.
+    this.ui.forgetResolvedResources();
     // Do NOT clear resolverOwnership here. Ownership is populated from the
     // loaded handler code (deployer step 3), which this method never touches,
     // and deploy() calls loadManifestData AFTER registering ownership. Clearing
@@ -627,6 +674,7 @@ export class ForgeSimulator {
     options?: InvokeOptions
   ): Promise<any> {
     const { moduleKey, contextOverride } = parseInvokeOptions(options);
+    payload = wireInvokePayload(functionKey, payload);
 
     // Web trigger handlers expect (request, context) — NOT the resolver
     // { payload, context } convention. Real Forge has no bridge-invoke path
@@ -972,6 +1020,12 @@ export class ForgeSimulator {
    * - event: event-specific payload ({ issue: {...} }, { sprint: {...} }, etc.)
    * - context: standard context object
    *
+   * The payload names its event as `eventType`, as every product event and
+   * custom app event does on Forge, unless `data` supplies one. The two life
+   * cycle events (`avi:forge:installed:app`, `avi:forge:upgraded:app`) have
+   * no such field, so they get none:
+   * https://developer.atlassian.com/platform/forge/events-reference/life-cycle/
+   *
    * Overload behavior:
    * - known documented trigger names get strong payload typing
    * - arbitrary strings still work for forward-compat and experimentation
@@ -993,7 +1047,7 @@ export class ForgeSimulator {
     }
 
     const context = this.buildFunctionContext('trigger');
-    const event = { event: eventName, ...data };
+    const event = triggerEventPayload(eventName, data);
 
     // Eval-10 F10: real custom app-event deliveries carry per-subscriber
     // `context` (cloudId + the RECEIVING trigger's moduleKey + userAccess)

@@ -338,7 +338,7 @@ export function createHeadlessHost(deps: HeadlessHostDeps): HeadlessHost {
     // ── Telemetry / platform ───────────────────────────────────────────
     async trackObjectStoreAction() {},
     async getFrameId() { return 'forge-sim-frame-headless'; },
-    async initFeatureFlags() {},
+    async initFeatureFlags() { return { feature_flags: {} }; },
     async isRovoEnabled() { return false; },
     // No consent banner is ever shown around a simulated app, so the host has
     // nothing published; null is the package's documented answer for that.

@@ -640,9 +640,9 @@ export function createApiHandler(
           // Client secrets load with the rest of the stored credentials
           // (loadAuthFromEnv), so on a channel that is not connecting,
           // "restart dev" alone does not help: say what does. Connected dev
-          // reloads them on a Tools-UI reset.
+          // loads them at boot.
           const how = options.connectByDefault === true
-            ? 'then reset from the Tools UI (or restart dev).'
+            ? 'then restart dev.'
             : '— client secrets load only when the server connects: `forge-sim deploy --connect` on the daemon, ' +
               'or `forge-sim dev` without --offline (and without FORGE_SIM_CONNECT=0).';
           return json(res, {

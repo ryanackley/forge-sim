@@ -207,6 +207,11 @@ export class SimulatedForgeSQL {
       version: this.options.mysqlVersion,
       dbName: this.options.dbName,
       logLevel: this.options.logLevel,
+      // The library enables MySQL's X Protocol by default and gives it a port
+      // without a bind address, so mysqld listens for it on every interface
+      // (node_modules/mysql-memory-server/dist/src/libraries/Executor.js:265-270).
+      // The simulator connects over the classic protocol only.
+      xEnabled: 'OFF',
     };
     this.db = await createDB(createOpts) as unknown as MySQLMemoryDB;
 
@@ -400,6 +405,16 @@ export class SimulatedForgeSQL {
    * Stop the MySQL server and clean up.
    */
   async stop(): Promise<void> {
+    // A start still in flight has no pool yet and may have no db. Returning
+    // now would let it finish afterwards and leave a server nobody stops:
+    // a test hook that timed out mid-start, then afterAll's stop().
+    if (this._starting) {
+      try {
+        await this._starting;
+      } catch {
+        // start() reports its own failure to whoever awaited it.
+      }
+    }
     if (this.pool) {
       await this.pool.end();
       this.pool = null;

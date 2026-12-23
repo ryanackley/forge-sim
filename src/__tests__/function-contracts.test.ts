@@ -110,12 +110,70 @@ app:
       // Verify two separate arguments
       expect(receivedArgs!).toHaveLength(2);
 
-      // First arg: event payload
-      expect(receivedArgs![0].event).toBe('avi:jira:created:issue');
-      expect(receivedArgs![0].issue).toEqual({ id: '123', key: 'TEST-1' });
+      // First arg: event payload. It names its event as `eventType`, the
+      // field Forge's payload tables list, and has no key Forge does not send.
+      // https://developer.atlassian.com/platform/forge/events-reference/jira/
+      expect(receivedArgs![0]).toEqual({
+        eventType: 'avi:jira:created:issue',
+        issue: { id: '123', key: 'TEST-1' },
+      });
 
       // Second arg: context
       expect(receivedArgs![1].installContext).toBeDefined();
+    });
+
+    describe('the event name in the payload', () => {
+      const TRIGGERS = `
+modules:
+  function:
+    - key: onEvent
+      handler: index.onEvent
+  trigger:
+    - key: several
+      function: onEvent
+      events:
+        - avi:jira:created:issue
+        - avi:jira:updated:issue
+        - avi:forge:installed:app
+        - avi:forge:upgraded:app
+app:
+  id: ari:cloud:ecosystem::app/test
+  runtime:
+    name: nodejs22.x
+`;
+      let received: any[];
+
+      beforeEach(async () => {
+        received = [];
+        sim.registerFunction('onEvent', async (event: any) => {
+          received.push(event);
+          return event.eventType;
+        }, 'trigger');
+        await sim.loadManifest(TRIGGERS);
+      });
+
+      it('lets one function subscribed to several events tell them apart', async () => {
+        const created = await sim.fireTrigger('avi:jira:created:issue', { issue: { id: '1', key: 'T-1' } } as any);
+        const updated = await sim.fireTrigger('avi:jira:updated:issue', { issue: { id: '1', key: 'T-1' } } as any);
+
+        expect(created).toEqual(['avi:jira:created:issue']);
+        expect(updated).toEqual(['avi:jira:updated:issue']);
+      });
+
+      it('keeps an eventType the caller supplies', async () => {
+        await sim.fireTrigger('avi:jira:created:issue', { eventType: 'as-written', issue: { id: '1' } } as any);
+
+        expect(received[0].eventType).toBe('as-written');
+      });
+
+      // The life cycle payload has no eventType:
+      // https://developer.atlassian.com/platform/forge/events-reference/life-cycle/
+      it.each(['avi:forge:installed:app', 'avi:forge:upgraded:app'])('adds nothing to a %s payload', async (name) => {
+        const payload = { id: 'install-1', app: { id: 'app-1', version: '2.0.0' } };
+        await sim.fireTrigger(name, payload as any);
+
+        expect(received[0]).toEqual(payload);
+      });
     });
 
     it('falls back to resolver-defined handlers for backward compat', async () => {
