@@ -504,7 +504,7 @@ The package runs only in the frontend. When a bundled backend function imports `
 | `i18n.createTranslationFunction(locale)` | ✅ | e2e (see `useTranslation`) | Real package. Same bundle |
 | `i18n.resetTranslationsCache()` | ✅ | `i18n-manifest.test.ts` | Real package. The next `t()` refetches `__LOCALES__`. forge-sim calls it itself on every deploy, `setTranslations()` and headless render |
 | `permissions` (egress/remote admin) | ❌ | — | Shape `{ egress: get/set/deleteDomain/deleteGroup, remote: get/set }`. Every method throws not-implemented |
-| `FeatureFlags` class | ✅ | `bridge-protocol.test.ts` | Real package (`initialize`, `checkFlag`, `shutdown`). Every flag evaluates to its `defaultValue`, because forge-sim has no flag backend |
+| `FeatureFlags` class | ✅ | `bridge-headless-host.test.ts`, `bridge-features.test.ts` | Real package (`initialize`, `checkFlag`, `shutdown`). The host answers an empty flag set, so every flag evaluates to its `defaultValue`: forge-sim has no flag backend |
 | `checkPermissions(required, runtime?)` | ✅ | `context-permissions-theme.test.ts` | Real package. Checks both scope and external (egress URL) requirements, against `context.permissions` when no runtime permissions are passed |
 | `createPermissionUtils(runtime)` | ✅ | — | Real package. `canFetchFrom` and `canLoadResource` match with `@forge/egress` |
 | `makeInvoke()` | ✅ | — | A typed factory over `invoke` |

@@ -206,6 +206,13 @@ describe('view', () => {
     await expect(callBridge('getFrameId')).resolves.toBe('forge-sim-frame-test-module');
   });
 
+  it('initFeatureFlags answers an empty flag set, the shape FeatureFlags.initialize() accepts', async () => {
+    // out/featureFlags/featureFlags.js:7,23-25 rejects initialize() unless the
+    // answer is an object with a `feature_flags` object.
+    await expect(callBridge('initFeatureFlags', { user: { id: 'u' }, config: { environment: 'development' } }))
+      .resolves.toEqual({ feature_flags: {} });
+  });
+
   it('getCookieConsentPreferences resolves null: no consent banner, so nothing published', async () => {
     // out/cookieConsent/getCookieConsentPreferences.js documents null for a
     // host that has published no preferences. A dev page shows no Atlassian
