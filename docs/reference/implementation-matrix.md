@@ -497,6 +497,7 @@ The package runs only in the frontend. When a bundled backend function imports `
 |-----|--------|-------|-------|
 | `showFlag(options)` | ✅ | `bridge-features.test.ts`, `manual-packaging.spec.ts` | Under `forge-sim dev`, shows a toast. Toasts stack, dismiss themselves, show actions and close by id with `closeFlag`. The real package requires an `id`. Headless, the call is recorded and nothing is drawn |
 | `rovo.open(payload)` | ❌ | `bridge-protocol.test.ts` | Rejects. forge-sim does not render the Rovo sidebar |
+| `panel.open(options)`, `panel.close()` | ❌ | `bridge-headless-host.test.ts` | Reject with the package's `Unable to open panel.` and `Unable to close panel.`. forge-sim does not render the product side panel, which Atlassian's package describes as not yet available |
 | `rovo.isEnabled()` | ✅ | — | Returns `false`, as on a site without Rovo |
 | `getCookieConsentPreferences()` | ✅ | `bridge-features.test.ts`, `bridge-protocol.test.ts` | Returns `null`, the package's answer when the host has published no preferences. forge-sim shows no consent banner |
 | `i18n.getTranslations(locale, options)` | ✅ | e2e (see `useTranslation`) | Real package. Fetches the same `__LOCALES__` bundle as `useTranslation()` |

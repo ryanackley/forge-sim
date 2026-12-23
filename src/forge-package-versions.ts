@@ -44,7 +44,7 @@ export const VERIFIED_FORGE_VERSIONS: Record<string, string> = {
   '@forge/events': '3.0.7',
   '@forge/resolver': '2.0.2',
   '@forge/react': '12.4.0',
-  '@forge/bridge': '7.2.1',
+  '@forge/bridge': '7.5.1',
   '@forge/jira-bridge': '0.40.1',
   '@forge/confluence-bridge': '3.1.1',
   '@forge/dashboards-bridge': '2.0.2',

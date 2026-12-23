@@ -8,6 +8,7 @@
  *                   runs `new URL()` on the answer and throws on null)
  * - view.createHistory  in-memory, history-v4 listener contract, fresh per call
  * - events           same-frame delivery, public and private
+ * - panel            rejects: no product side panel is drawn
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { createRequire } from 'node:module';
@@ -93,5 +94,18 @@ describe('events (headless, same frame)', () => {
     s2.unsubscribe();
     await bridge.events.emit('ping', 3);
     expect(priv).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('panel (headless)', () => {
+  it('open and close reject with the package\'s own errors: there is no side panel to draw', async () => {
+    // out/panel/panel.js:17-22,31-36 turns any host rejection into these.
+    await expect(bridge.panel.open({ resource: 'main' })).rejects.toThrow('Unable to open panel.');
+    await expect(bridge.panel.close()).rejects.toThrow('Unable to close panel.');
+  });
+
+  it('rejects a render value other than native before any bridge call', async () => {
+    await expect(bridge.panel.open({ resource: 'main', render: 'web' as any })).rejects.toThrow(/Only 'native' is supported/);
+    expect(sim.ui.getBridgeCalls()).toEqual([]);
   });
 });

@@ -544,3 +544,7 @@ The packaging standard reserves names starting with `__` (they "cannot be used b
 ## `sim.fireTrigger()` hands the handler the caller's payload object
 
 An invoke payload is delivered as JSON (`wireInvokePayload` in `src/simulator.ts`), but a trigger's `data` is spread into the event the handler receives, so nested objects are the caller's own and a non-JSON value such as a `Date` arrives live. On Forge an event payload is JSON. Left because a trigger payload is written by the test as the JSON it stands for, and no app-visible difference was shown. A fix applies the same serialization in `triggerEventPayload`.
+
+## `requestJira({ path, contextAri })` from the frontend ignores `contextAri`
+
+Since `@forge/bridge` 7.3.0, `requestJira` and `requestConfluence` accept a target object, and the `fetch` frame then carries a `contextAri` beside `restPath` (`node_modules/@forge/bridge/out/fetch/fetch.js:86-103`). `BridgeHost.fetchProduct(product, restPath, init)` (`src/bridge/protocol/host.ts`) has no parameter for it, so both hosts send the request to the one simulated site whatever the ARI names. On Forge an app installed in a unit uses it to pick one of several connected product contexts. Left because the simulator has a single site per product and no model of a unit. A fix must decide whether a `contextAri` that does not match the simulated site is refused, or whether mocks can be registered per context.
